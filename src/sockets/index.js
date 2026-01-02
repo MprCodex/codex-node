@@ -1,0 +1,413 @@
+const jwt = require('jsonwebtoken');
+const { Models } = require('../models');
+const DockerUtils = require('../utils/docker');
+
+const activeSessions = new Map(); // socketId -> { userId, teamId, projectId }
+const projectStreamProcesses = new Map(); // projectId -> child_process
+
+/**
+ * Initialize Socket.io handlers
+ */
+function initializeSocketHandlers(io) {
+  // Authentication middleware for Socket.io
+  io.use(async (socket, next) => {
+    try {
+      const token = socket.handshake.auth.token;
+      
+      if (!token) {
+        return next(new Error('Authentication error: No token provided'));
+      }
+
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      const user = await Models.users().findOne({ userId: decoded.userId });
+
+      if (!user) {
+        return next(new Error('Authentication error: User not found'));
+      }
+
+      socket.userId = user.userId;
+      socket.username = user.username;
+      next();
+    } catch (error) {
+      next(new Error('Authentication error: Invalid token'));
+    }
+  });
+
+  io.on('connection', (socket) => {
+    console.log(`User connected: ${socket.username} (${socket.userId})`);
+
+    /**
+     * Join a team/project room
+     */
+    socket.on('join-project', async (data) => {
+      try {
+        const { teamId, projectId } = data;
+
+        // Verify access
+        const team = await Models.teams().findOne({ teamId });
+        const project = await Models.projects().findOne({ projectId });
+
+        if (!team || !project || project.teamId !== teamId) {
+          return socket.emit('error', { message: 'Invalid team or project' });
+        }
+
+        const isMember = team.members.some(m => m.userId === socket.userId);
+        if (!isMember) {
+          return socket.emit('error', { message: 'Not a team member' });
+        }
+
+        // Join room
+        const roomName = `${teamId}-${projectId}`;
+        socket.join(roomName);
+        socket.currentRoom = roomName;
+        socket.teamId = teamId;
+        socket.projectId = projectId;
+
+        // Save session
+        activeSessions.set(socket.id, {
+          userId: socket.userId,
+          teamId,
+          projectId,
+          connectedAt: new Date()
+        });
+
+        await Models.sessions().insertOne({
+          socketId: socket.id,
+          userId: socket.userId,
+          teamId,
+          projectId,
+          activeFiles: [],
+          connectedAt: new Date(),
+          lastActivity: new Date()
+        });
+
+        // Resume project if paused
+        if (project.status === 'paused' || project.status === 'stopped') {
+          if (project.status === 'paused') {
+            await DockerUtils.unpauseContainer(project.containerId);
+          } else {
+            await DockerUtils.startContainer(project.containerId);
+          }
+          
+          await Models.projects().updateOne(
+            { projectId },
+            { $set: { status: 'running', lastAccessed: new Date() } }
+          );
+        }
+
+        // Send active locks to the new user
+        const locks = await Models.fileLocks().find({ teamId, projectId }).toArray();
+        socket.emit('active-locks', { locks });
+
+        // Notify others
+        socket.to(roomName).emit('user-joined', {
+          userId: socket.userId,
+          username: socket.username
+        });
+
+        socket.emit('joined-project', {
+          message: 'Successfully joined project',
+          projectId,
+          teamId
+        });
+
+        console.log(`${socket.username} joined project ${projectId}`);
+      } catch (error) {
+        console.error('Join project error:', error);
+        socket.emit('error', { message: 'Failed to join project' });
+      }
+    });
+
+    /**
+     * Open a file (acquire lock)
+     */
+    socket.on('open-file', async (data) => {
+      try {
+        const { filename, projectId } = data;
+        const { teamId } = socket;
+
+        if (!teamId || !projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        // Check if file is already locked
+        const existingLock = await Models.fileLocks().findOne({
+          teamId,
+          projectId,
+          filename
+        });
+
+        if (existingLock) {
+          return socket.emit('file-locked', {
+            filename,
+            lockedBy: existingLock.lockedBy,
+            message: `File is locked by another user`
+          });
+        }
+
+        // Create lock
+        await Models.fileLocks().insertOne({
+          teamId,
+          projectId,
+          filename,
+          lockedBy: socket.userId,
+          socketId: socket.id,
+          timestamp: new Date()
+        });
+
+        // Update session
+        await Models.sessions().updateOne(
+          { socketId: socket.id },
+          {
+            $addToSet: { activeFiles: filename },
+            $set: { lastActivity: new Date() }
+          }
+        );
+
+        // Broadcast to team
+        io.to(socket.currentRoom).emit('file-opened', {
+          filename,
+          userId: socket.userId,
+          username: socket.username
+        });
+
+        console.log(`${socket.username} opened file: ${filename}`);
+      } catch (error) {
+        console.error('Open file error:', error);
+        socket.emit('error', { message: 'Failed to open file' });
+      }
+    });
+
+    /**
+     * Close a file (release lock)
+     */
+    socket.on('close-file', async (data) => {
+      try {
+        const { filename } = data;
+        const { teamId, projectId } = socket;
+
+        if (!teamId || !projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        // Remove lock
+        await Models.fileLocks().deleteOne({
+          teamId,
+          projectId,
+          filename,
+          lockedBy: socket.userId
+        });
+
+        // Update session
+        await Models.sessions().updateOne(
+          { socketId: socket.id },
+          { $pull: { activeFiles: filename } }
+        );
+
+        // Broadcast to team
+        io.to(socket.currentRoom).emit('file-closed', {
+          filename,
+          userId: socket.userId
+        });
+
+        console.log(`${socket.username} closed file: ${filename}`);
+      } catch (error) {
+        console.error('Close file error:', error);
+        socket.emit('error', { message: 'Failed to close file' });
+      }
+    });
+
+    /**
+     * File edit event (for real-time sync)
+     */
+    socket.on('file-edit', async (data) => {
+      try {
+        const { filename, content, diff } = data;
+        const { teamId, projectId } = socket;
+
+        if (!teamId || !projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        // Verify user has lock
+        const lock = await Models.fileLocks().findOne({
+          teamId,
+          projectId,
+          filename,
+          lockedBy: socket.userId
+        });
+
+        if (!lock) {
+          return socket.emit('error', { message: 'You do not have lock on this file' });
+        }
+
+        // Broadcast to other users in the room (except sender)
+        socket.to(socket.currentRoom).emit('file-update', {
+          filename,
+          content,
+          diff,
+          userId: socket.userId
+        });
+
+        // Update last activity
+        await Models.sessions().updateOne(
+          { socketId: socket.id },
+          { $set: { lastActivity: new Date() } }
+        );
+      } catch (error) {
+        console.error('File edit error:', error);
+        socket.emit('error', { message: 'Failed to broadcast edit' });
+      }
+    });
+
+    /**
+     * Start streaming terminal output
+     */
+    socket.on('start-terminal', async (data) => {
+      try {
+        const { projectId } = socket;
+
+        if (!projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        const project = await Models.projects().findOne({ projectId });
+        
+        if (!project) {
+          return socket.emit('error', { message: 'Project not found' });
+        }
+
+        // Stop existing stream if any
+        if (projectStreamProcesses.has(projectId)) {
+          projectStreamProcesses.get(projectId).kill();
+        }
+
+        // Start streaming logs
+        const streamProcess = DockerUtils.streamLogs(project.containerId, (output) => {
+          io.to(socket.currentRoom).emit('terminal-output', output);
+        });
+
+        projectStreamProcesses.set(projectId, streamProcess);
+
+        socket.emit('terminal-started', { message: 'Terminal stream started' });
+      } catch (error) {
+        console.error('Start terminal error:', error);
+        socket.emit('error', { message: 'Failed to start terminal' });
+      }
+    });
+
+    /**
+     * Execute command in container
+     */
+    socket.on('execute-command', async (data) => {
+      try {
+        const { command } = data;
+        const { projectId } = socket;
+
+        if (!projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        const project = await Models.projects().findOne({ projectId });
+        
+        if (!project) {
+          return socket.emit('error', { message: 'Project not found' });
+        }
+
+        const result = await DockerUtils.execInContainer(project.containerId, command);
+
+        socket.emit('command-result', result);
+
+        // Broadcast to team
+        io.to(socket.currentRoom).emit('terminal-output', {
+          type: 'stdout',
+          data: result.stdout
+        });
+
+        if (result.stderr) {
+          io.to(socket.currentRoom).emit('terminal-output', {
+            type: 'stderr',
+            data: result.stderr
+          });
+        }
+      } catch (error) {
+        console.error('Execute command error:', error);
+        socket.emit('error', { message: 'Failed to execute command' });
+      }
+    });
+
+    /**
+     * Handle disconnection
+     */
+    socket.on('disconnect', async () => {
+      try {
+        console.log(`User disconnected: ${socket.username}`);
+
+        const session = activeSessions.get(socket.id);
+        
+        if (session) {
+          const { teamId, projectId } = session;
+
+          // Remove all locks held by this user
+          await Models.fileLocks().deleteMany({
+            socketId: socket.id
+          });
+
+          // Remove session
+          await Models.sessions().deleteOne({ socketId: socket.id });
+          activeSessions.delete(socket.id);
+
+          // Notify others
+          if (socket.currentRoom) {
+            socket.to(socket.currentRoom).emit('user-left', {
+              userId: socket.userId,
+              username: socket.username
+            });
+          }
+
+          // Check if anyone else is in the project
+          const remainingSessions = await Models.sessions().countDocuments({
+            teamId,
+            projectId
+          });
+
+          // Pause container if no one is connected
+          if (remainingSessions === 0) {
+            const project = await Models.projects().findOne({ projectId });
+            
+            if (project && project.status === 'running') {
+              setTimeout(async () => {
+                // Double check after delay
+                const stillEmpty = await Models.sessions().countDocuments({
+                  teamId,
+                  projectId
+                });
+
+                if (stillEmpty === 0) {
+                  await DockerUtils.pauseContainer(project.containerId);
+                  await Models.projects().updateOne(
+                    { projectId },
+                    { $set: { status: 'paused' } }
+                  );
+                  console.log(`Project ${projectId} paused due to inactivity`);
+                }
+              }, parseInt(process.env.SESSION_IDLE_TIMEOUT_MS) || 30000);
+            }
+
+            // Stop terminal stream
+            if (projectStreamProcesses.has(projectId)) {
+              projectStreamProcesses.get(projectId).kill();
+              projectStreamProcesses.delete(projectId);
+            }
+          }
+        }
+      } catch (error) {
+        console.error('Disconnect handler error:', error);
+      }
+    });
+  });
+
+  console.log('Socket.io handlers initialized');
+}
+
+module.exports = { initializeSocketHandlers };
