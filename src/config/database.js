@@ -3,28 +3,64 @@ const { MongoClient } = require('mongodb');
 let db = null;
 let client = null;
 
-const connectDB = async () => {
-  try {
-    const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017';
-    const dbName = process.env.MONGODB_DB_NAME || 'collaborative-coding';
+const connectDB = async (retries = 3) => {
+  const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017';
+  const dbName = process.env.MONGODB_DB_NAME || 'collaborative-coding';
 
-    client = new MongoClient(uri, {
-      maxPoolSize: 10,
-      minPoolSize: 5,
-      serverSelectionTimeoutMS: 5000,
-    });
+  // Mask password in logs
+  const maskedUri = uri.replace(/:([^@]+)@/, ':****@');
+  console.log(`[DB] Connecting to: ${maskedUri}`);
+  console.log(`[DB] Database name: ${dbName}`);
 
-    await client.connect();
-    db = client.db(dbName);
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      console.log(`[DB] Connection attempt ${attempt}/${retries}...`);
+      
+      client = new MongoClient(uri, {
+        maxPoolSize: 10,
+        minPoolSize: 5,
+        serverSelectionTimeoutMS: 10000,  // Increased to 10s
+        connectTimeoutMS: 10000,
+        socketTimeoutMS: 45000,
+        retryWrites: true,
+        retryReads: true,
+      });
 
-    // Create indexes
-    await createIndexes();
+      await client.connect();
+      db = client.db(dbName);
 
-    console.log(`Connected to MongoDB database: ${dbName}`);
-    return db;
-  } catch (error) {
-    console.error('MongoDB connection error:', error);
-    throw error;
+      // Test the connection with a ping
+      await db.command({ ping: 1 });
+      console.log(`[DB] ✓ Connected to MongoDB database: ${dbName}`);
+
+      // Create indexes
+      await createIndexes();
+
+      return db;
+    } catch (error) {
+      console.error(`[DB] ✗ Attempt ${attempt} failed:`, error.message);
+      
+      if (error.message.includes('ENOTFOUND') || error.message.includes('getaddrinfo')) {
+        console.error('[DB] DNS resolution failed. Check your internet connection.');
+      } else if (error.message.includes('authentication') || error.message.includes('auth')) {
+        console.error('[DB] Authentication failed. Check username/password in MONGODB_URI.');
+      } else if (error.message.includes('timed out')) {
+        console.error('[DB] Connection timed out. Possible causes:');
+        console.error('     - Your IP is not whitelisted in MongoDB Atlas');
+        console.error('     - Firewall blocking outbound connections to port 27017');
+        console.error('     - VPN/proxy interfering with connection');
+      }
+
+      if (attempt === retries) {
+        console.error('[DB] All connection attempts failed.');
+        throw error;
+      }
+      
+      // Wait before retrying (exponential backoff)
+      const waitTime = attempt * 2000;
+      console.log(`[DB] Retrying in ${waitTime / 1000}s...`);
+      await new Promise(resolve => setTimeout(resolve, waitTime));
+    }
   }
 };
 
