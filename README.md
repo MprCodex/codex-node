@@ -6,6 +6,8 @@ A real-time collaborative coding platform backend with Docker-based code executi
 
 - 🚀 **Project Initialization**: Create projects from templates (Next.js, React, Vue, Python, Flask, Express)
 - 🐳 **Docker Integration**: Isolated, persistent container execution per project
+- 🏊 **Container Pool**: Pre-warmed containers for instant project startup
+- 🔄 **Container Lifecycle**: Automatic pause/resume based on activity
 - 🔒 **File Locking**: Team-based file locking to prevent concurrent edits
 - ⚡ **Real-Time Collaboration**: WebSocket-based live editing and terminal streaming
 - 👥 **Team Management**: Multi-user teams with role-based access control
@@ -25,7 +27,7 @@ A real-time collaborative coding platform backend with Docker-based code executi
 
 - Node.js 18+
 - MongoDB 6+
-- Docker Engine
+- Docker Engine 20.10+
 - At least 4GB RAM
 - 10GB+ disk space for projects
 
@@ -52,13 +54,19 @@ A real-time collaborative coding platform backend with Docker-based code executi
    PORT=3000
    MONGODB_URI=mongodb://localhost:27017/collaborative-coding
    JWT_SECRET=your-super-secret-key
-   PROJECTS_BASE_PATH=/projects
+   PROJECTS_DIR=/var/codex/projects
+   
+   # Container Pool (optional)
+   ENABLE_CONTAINER_POOL=true
+   POOL_SIZE_PYTHON=3
+   POOL_SIZE_NEXTJS=3
+   POOL_SIZE_NODEJS=3
    ```
 
 4. **Create projects directory**
    ```bash
-   sudo mkdir -p /projects
-   sudo chmod 777 /projects
+   sudo mkdir -p /var/codex/projects
+   sudo chmod 777 /var/codex/projects
    ```
 
 5. **Start MongoDB** (if not running)
@@ -70,9 +78,16 @@ A real-time collaborative coding platform backend with Docker-based code executi
    sudo systemctl start mongod
    ```
 
-6. **Create Docker network** (optional, for project containers)
+6. **Build Docker images** (for container pool)
    ```bash
-   docker network create coding-platform-network
+   cd docker/images
+   chmod +x build.sh
+   ./build.sh
+   ```
+
+7. **Create Docker network**
+   ```bash
+   docker network create codex-network
    ```
 
 ## Running the Server
@@ -88,6 +103,17 @@ npm start
 ```
 
 The server will start on `http://localhost:3000` (or the port specified in `.env`)
+
+## Container Setup
+
+For detailed container setup and configuration, see [docs/CONTAINER_SETUP.md](docs/CONTAINER_SETUP.md).
+
+Quick overview:
+- Pre-built images for Python, Next.js, and Node.js
+- Container pool for instant allocation (< 2s)
+- Automatic pause/resume based on activity
+- File sync between host and container
+- WebSocket events for real-time status updates
 
 ## API Documentation
 

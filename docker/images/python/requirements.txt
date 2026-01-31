@@ -1,0 +1,30 @@
+# Python packages for CodeX development container
+# Separated for better layer caching
+
+# Web frameworks
+flask>=3.0.0
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+gunicorn>=21.2.0
+
+# HTTP clients
+requests>=2.31.0
+httpx>=0.26.0
+
+# Data processing
+pandas>=2.1.0
+numpy>=1.26.0
+
+# Configuration
+python-dotenv>=1.0.0
+pydantic>=2.5.0
+
+# Databases
+sqlalchemy>=2.0.0
+pymongo>=4.6.0
+redis>=5.0.0
+
+# Testing & Quality
+pytest>=7.4.0
+black>=24.1.0
+flake8>=7.0.0

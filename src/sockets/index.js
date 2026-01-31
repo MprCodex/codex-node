@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const { Models } = require('../models');
 const DockerUtils = require('../utils/docker');
+const containerService = require('../services/containerService');
 
 const activeSessions = new Map(); // socketId -> { userId, teamId, projectId }
 const projectStreamProcesses = new Map(); // projectId -> child_process
@@ -82,17 +83,32 @@ function initializeSocketHandlers(io) {
         });
 
         // Resume project if paused
-        if (project.status === 'paused' || project.status === 'stopped') {
-          if (project.status === 'paused') {
-            await DockerUtils.unpauseContainer(project.containerId);
-          } else {
-            await DockerUtils.startContainer(project.containerId);
+        if (project.container?.status === 'paused' || project.container?.status === 'stopped') {
+          try {
+            const containerDetails = await containerService.startContainer(projectId);
+            socket.emit('container-status', {
+              projectId,
+              containerId: containerDetails.containerId,
+              status: 'running',
+              hostPort: containerDetails.hostPort,
+              internalPort: containerDetails.internalPort
+            });
+          } catch (containerError) {
+            console.warn('Could not start container:', containerError.message);
+            socket.emit('container-error', {
+              projectId,
+              error: containerError.message
+            });
           }
-          
-          await Models.projects().updateOne(
-            { projectId },
-            { $set: { status: 'running', lastAccessed: new Date() } }
-          );
+        } else if (project.container?.status === 'running') {
+          // Emit current container status
+          socket.emit('container-status', {
+            projectId,
+            containerId: project.container.containerId,
+            status: 'running',
+            hostPort: project.container.hostPort,
+            internalPort: project.container.internalPort
+          });
         }
 
         // Send active locks to the new user
@@ -314,7 +330,7 @@ function initializeSocketHandlers(io) {
           return socket.emit('error', { message: 'Project not found' });
         }
 
-        const result = await DockerUtils.execInContainer(project.containerId, command);
+        const result = await DockerUtils.execInContainer(project.container?.containerId, command);
 
         socket.emit('command-result', result);
 
@@ -333,6 +349,178 @@ function initializeSocketHandlers(io) {
       } catch (error) {
         console.error('Execute command error:', error);
         socket.emit('error', { message: 'Failed to execute command' });
+      }
+    });
+
+    // ============================================
+    // CONTAINER MANAGEMENT SOCKET EVENTS
+    // ============================================
+
+    /**
+     * Start project container
+     */
+    socket.on('start-container', async (data) => {
+      try {
+        const projectId = data?.projectId || socket.projectId;
+
+        if (!projectId) {
+          return socket.emit('error', { message: 'Project ID required' });
+        }
+
+        socket.emit('container-logs', {
+          timestamp: new Date(),
+          level: 'info',
+          message: 'Starting container...'
+        });
+
+        const containerDetails = await containerService.startContainer(projectId);
+
+        socket.emit('container-status', {
+          projectId,
+          containerId: containerDetails.containerId,
+          status: 'running',
+          hostPort: containerDetails.hostPort,
+          internalPort: containerDetails.internalPort
+        });
+
+        // Notify room members
+        if (socket.currentRoom) {
+          socket.to(socket.currentRoom).emit('container-status', {
+            projectId,
+            containerId: containerDetails.containerId,
+            status: 'running',
+            hostPort: containerDetails.hostPort,
+            internalPort: containerDetails.internalPort
+          });
+        }
+
+        socket.emit('container-logs', {
+          timestamp: new Date(),
+          level: 'info',
+          message: 'Container started successfully'
+        });
+      } catch (error) {
+        console.error('Start container error:', error);
+        socket.emit('container-error', {
+          projectId: data?.projectId || socket.projectId,
+          error: error.message
+        });
+      }
+    });
+
+    /**
+     * Stop/pause project container
+     */
+    socket.on('stop-container', async (data) => {
+      try {
+        const projectId = data?.projectId || socket.projectId;
+        const pause = data?.pause !== false; // Default to pause
+
+        if (!projectId) {
+          return socket.emit('error', { message: 'Project ID required' });
+        }
+
+        socket.emit('container-logs', {
+          timestamp: new Date(),
+          level: 'info',
+          message: pause ? 'Pausing container...' : 'Stopping container...'
+        });
+
+        await containerService.stopContainer(projectId, pause);
+
+        const status = pause ? 'paused' : 'stopped';
+
+        socket.emit('container-status', {
+          projectId,
+          status
+        });
+
+        // Notify room members
+        if (socket.currentRoom) {
+          socket.to(socket.currentRoom).emit('container-status', {
+            projectId,
+            status
+          });
+        }
+
+        socket.emit('container-logs', {
+          timestamp: new Date(),
+          level: 'info',
+          message: `Container ${status} successfully`
+        });
+      } catch (error) {
+        console.error('Stop container error:', error);
+        socket.emit('container-error', {
+          projectId: data?.projectId || socket.projectId,
+          error: error.message
+        });
+      }
+    });
+
+    /**
+     * Get container status
+     */
+    socket.on('get-container-status', async (data) => {
+      try {
+        const projectId = data?.projectId || socket.projectId;
+
+        if (!projectId) {
+          return socket.emit('error', { message: 'Project ID required' });
+        }
+
+        const containerDetails = await containerService.getProjectContainer(projectId);
+
+        if (containerDetails) {
+          socket.emit('container-status', {
+            projectId,
+            containerId: containerDetails.containerId,
+            status: containerDetails.status,
+            hostPort: containerDetails.hostPort,
+            internalPort: containerDetails.internalPort,
+            assignedAt: containerDetails.assignedAt
+          });
+        } else {
+          socket.emit('container-status', {
+            projectId,
+            status: 'not-assigned'
+          });
+        }
+      } catch (error) {
+        console.error('Get container status error:', error);
+        socket.emit('container-error', {
+          projectId: data?.projectId || socket.projectId,
+          error: error.message
+        });
+      }
+    });
+
+    /**
+     * Execute command in container (via socket)
+     */
+    socket.on('container-exec', async (data) => {
+      try {
+        const { command } = data;
+        const projectId = data?.projectId || socket.projectId;
+
+        if (!projectId || !command) {
+          return socket.emit('error', { message: 'Project ID and command required' });
+        }
+
+        const result = await containerService.execInContainer(projectId, command);
+
+        socket.emit('container-exec-result', {
+          projectId,
+          command,
+          code: result.code,
+          stdout: result.stdout,
+          stderr: result.stderr
+        });
+      } catch (error) {
+        console.error('Container exec error:', error);
+        socket.emit('container-error', {
+          projectId: data?.projectId || socket.projectId,
+          error: error.message
+        });
       }
     });
 
@@ -375,7 +563,7 @@ function initializeSocketHandlers(io) {
           if (remainingSessions === 0) {
             const project = await Models.projects().findOne({ projectId });
             
-            if (project && project.status === 'running') {
+            if (project && project.container?.status === 'running') {
               setTimeout(async () => {
                 // Double check after delay
                 const stillEmpty = await Models.sessions().countDocuments({
@@ -384,12 +572,12 @@ function initializeSocketHandlers(io) {
                 });
 
                 if (stillEmpty === 0) {
-                  await DockerUtils.pauseContainer(project.containerId);
-                  await Models.projects().updateOne(
-                    { projectId },
-                    { $set: { status: 'paused' } }
-                  );
-                  console.log(`Project ${projectId} paused due to inactivity`);
+                  try {
+                    await containerService.stopContainer(projectId, true); // pause=true
+                    console.log(`Project ${projectId} container paused due to inactivity`);
+                  } catch (err) {
+                    console.error(`Failed to pause container for ${projectId}:`, err.message);
+                  }
                 }
               }, parseInt(process.env.SESSION_IDLE_TIMEOUT_MS) || 30000);
             }

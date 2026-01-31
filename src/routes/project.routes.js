@@ -4,6 +4,8 @@ const { body, validationResult } = require('express-validator');
 const { Models } = require('../models');
 const { authMiddleware } = require('../middleware/auth');
 const { verifyProjectAccess } = require('../middleware/teamAuth');
+const containerService = require('../services/containerService');
+const containerConfig = require('../config/containerConfig');
 
 const router = express.Router();
 
@@ -12,12 +14,17 @@ router.use(authMiddleware);
 
 /**
  * POST /api/projects
- * Create a new project under a team
+ * Create a new project under a team with container assignment
  */
 router.post('/', [
   body('name').trim().isLength({ min: 1 }),
   body('teamId').notEmpty(),
-  body('type').optional().isString()
+  body('type').optional().isString().custom((value) => {
+    if (value && !containerConfig.isSupported(value)) {
+      throw new Error(`Unsupported project type: ${value}. Supported types: ${containerConfig.supportedTypes.join(', ')}`);
+    }
+    return true;
+  })
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -34,26 +41,74 @@ router.post('/', [
     if (!isMember) return res.status(403).json({ error: 'Not a team member' });
 
     const projectId = uuidv4();
+    const projectType = type || 'nodejs';
+    const containerType = containerConfig.getContainerType(projectType);
+
+    // Create project in DB (without container initially)
     const project = {
       projectId,
       name,
-      type: type || 'express',
-      containerId: null,
-      status: 'stopped',
+      type: projectType,
       teamId,
       createdBy: userId,
       createdAt: new Date(),
       lastAccessed: new Date(),
-      port: null,
-      metadata: {}
+      container: {
+        containerId: null,
+        containerName: null,
+        imageName: null,
+        status: 'creating',
+        assignedAt: null,
+        lastUsed: null,
+        hostPort: null,
+        internalPort: null,
+        error: null
+      },
+      metadata: {
+        entryCommand: null,
+        installedPackages: [],
+        envVars: {},
+        dependencies: {}
+      }
     };
 
     await Models.projects().insertOne(project);
 
-    // add to team.projects
+    // Add to team.projects
     await Models.teams().updateOne({ teamId }, { $push: { projects: projectId } });
 
-    res.status(201).json({ message: 'Project created', project });
+    // Assign container from pool (async - don't block response)
+    let containerDetails = null;
+    try {
+      containerDetails = await containerService.assignContainer(projectId, projectType, teamId);
+      project.container = {
+        containerId: containerDetails.containerId,
+        containerName: containerDetails.containerName,
+        imageName: containerConfig.getImage(containerType),
+        status: 'running',
+        assignedAt: new Date(),
+        lastUsed: new Date(),
+        hostPort: containerDetails.hostPort,
+        internalPort: containerDetails.internalPort,
+        error: null
+      };
+    } catch (containerError) {
+      console.error('Container assignment failed:', containerError.message);
+      project.container.status = 'error';
+      project.container.error = containerError.message;
+      
+      // Update project with error status
+      await Models.projects().updateOne(
+        { projectId },
+        { $set: { 'container.status': 'error', 'container.error': containerError.message } }
+      );
+    }
+
+    res.status(201).json({ 
+      message: 'Project created', 
+      project,
+      container: containerDetails
+    });
   } catch (error) {
     console.error('Create project error:', error);
     res.status(500).json({ error: 'Failed to create project' });
@@ -139,6 +194,14 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
       return res.status(403).json({ error: 'Admin access required to delete project' });
     }
 
+    // Release container back to pool
+    try {
+      await containerService.releaseContainer(project.projectId, true);
+    } catch (containerError) {
+      console.error('Error releasing container:', containerError.message);
+      // Continue with deletion even if container release fails
+    }
+
     await Models.projects().deleteOne({ projectId: project.projectId });
     await Models.teams().updateOne({ teamId: team.teamId }, { $pull: { projects: project.projectId } });
 
@@ -146,6 +209,184 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
   } catch (error) {
     console.error('Delete project error:', error);
     res.status(500).json({ error: 'Failed to delete project' });
+  }
+});
+
+// ============================================
+// CONTAINER MANAGEMENT ENDPOINTS
+// ============================================
+
+/**
+ * GET /api/projects/:projectId/container
+ * Get container info for a project
+ */
+router.get('/:projectId/container', verifyProjectAccess, async (req, res) => {
+  try {
+    const { project } = req;
+
+    // Get container details
+    const container = await containerService.getProjectContainer(project.projectId);
+
+    if (!container) {
+      return res.status(404).json({ 
+        error: 'No container assigned to this project',
+        containerStatus: project.container?.status || 'not-assigned'
+      });
+    }
+
+    res.json({ container });
+  } catch (error) {
+    console.error('Get container error:', error);
+    res.status(500).json({ error: 'Failed to get container info' });
+  }
+});
+
+/**
+ * POST /api/projects/:projectId/container/start
+ * Start project container
+ */
+router.post('/:projectId/container/start', verifyProjectAccess, async (req, res) => {
+  try {
+    const { project } = req;
+
+    // Check if container exists
+    const existingContainer = await containerService.getProjectContainer(project.projectId);
+    
+    if (!existingContainer) {
+      // Assign a new container
+      const containerDetails = await containerService.assignContainer(
+        project.projectId,
+        project.type,
+        project.teamId
+      );
+      
+      return res.json({ 
+        message: 'Container assigned and started',
+        container: containerDetails
+      });
+    }
+
+    // Start existing container
+    const container = await containerService.startContainer(project.projectId);
+
+    res.json({ 
+      message: 'Container started',
+      container
+    });
+  } catch (error) {
+    console.error('Start container error:', error);
+    res.status(500).json({ error: 'Failed to start container' });
+  }
+});
+
+/**
+ * POST /api/projects/:projectId/container/stop
+ * Stop/pause project container
+ */
+router.post('/:projectId/container/stop', verifyProjectAccess, async (req, res) => {
+  try {
+    const { project } = req;
+    const { pause = true } = req.body;
+
+    await containerService.stopContainer(project.projectId, pause);
+
+    res.json({ 
+      message: pause ? 'Container paused' : 'Container stopped',
+      status: pause ? 'paused' : 'stopped'
+    });
+  } catch (error) {
+    console.error('Stop container error:', error);
+    res.status(500).json({ error: 'Failed to stop container' });
+  }
+});
+
+/**
+ * POST /api/projects/:projectId/container/exec
+ * Execute command in project container
+ */
+router.post('/:projectId/container/exec', verifyProjectAccess, [
+  body('command').notEmpty().withMessage('Command is required')
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+    const { project } = req;
+    const { command } = req.body;
+
+    const result = await containerService.execInContainer(project.projectId, command);
+
+    res.json({ 
+      code: result.code,
+      stdout: result.stdout,
+      stderr: result.stderr
+    });
+  } catch (error) {
+    console.error('Exec command error:', error);
+    res.status(500).json({ error: 'Failed to execute command' });
+  }
+});
+
+/**
+ * POST /api/projects/:projectId/container/sync
+ * Sync files between container and host
+ */
+router.post('/:projectId/container/sync', verifyProjectAccess, async (req, res) => {
+  try {
+    const { project } = req;
+    const { direction = 'from-container' } = req.body;
+
+    if (direction === 'from-container') {
+      await containerService.syncProjectFiles(project.projectId);
+    } else if (direction === 'to-container') {
+      await containerService.pushProjectFiles(project.projectId);
+    } else {
+      return res.status(400).json({ error: 'Invalid direction. Use "from-container" or "to-container"' });
+    }
+
+    res.json({ message: `Files synced ${direction}` });
+  } catch (error) {
+    console.error('Sync files error:', error);
+    res.status(500).json({ error: 'Failed to sync files' });
+  }
+});
+
+/**
+ * POST /api/projects/:projectId/container/reassign
+ * Reassign a new container to the project (force new container)
+ */
+router.post('/:projectId/container/reassign', verifyProjectAccess, async (req, res) => {
+  try {
+    const { project, team } = req;
+    const { userId } = req.user;
+
+    // Only admin/owner can reassign containers
+    const member = team.members.find(m => m.userId === userId);
+    if (!member || !['owner', 'admin'].includes(member.role)) {
+      return res.status(403).json({ error: 'Admin access required to reassign container' });
+    }
+
+    // Release existing container
+    try {
+      await containerService.releaseContainer(project.projectId, true);
+    } catch (releaseError) {
+      console.warn('Error releasing old container:', releaseError.message);
+    }
+
+    // Assign new container
+    const containerDetails = await containerService.assignContainer(
+      project.projectId,
+      project.type,
+      project.teamId
+    );
+
+    res.json({ 
+      message: 'Container reassigned',
+      container: containerDetails
+    });
+  } catch (error) {
+    console.error('Reassign container error:', error);
+    res.status(500).json({ error: 'Failed to reassign container' });
   }
 });
 

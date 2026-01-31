@@ -20,48 +20,68 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐          │
 │  │ Auth Routes  │  │ Team Routes  │  │ File Routes  │          │
 │  └──────────────┘  └──────────────┘  └──────────────┘          │
-│  ┌──────────────┐  ┌──────────────────────────────────┐        │
-│  │Project Routes│  │   WebSocket Event Handlers        │        │
-│  └──────────────┘  └──────────────────────────────────┘        │
+│  ┌──────────────┐  ┌─────────────────┐  ┌────────────────────┐ │
+│  │Project Routes│  │Container Routes │  │WebSocket Handlers  │ │
+│  └──────────────┘  └─────────────────┘  └────────────────────┘ │
 └────────────┬─────────────────────────────────────────────┬──────┘
              │                                              │
-             │                                              │
 ┌────────────▼──────────────────┐            ┌─────────────▼───────┐
-│     Business Logic Layer       │            │   Real-Time Layer   │
+│     Service Layer              │            │   Real-Time Layer   │
 │  ┌────────────────────────┐   │            │  ┌──────────────┐  │
-│  │  Docker Management     │   │            │  │File Locking  │  │
-│  │  - Build Images        │   │            │  │Broadcasting  │  │
-│  │  - Run Containers      │   │            │  │Session Mgmt  │  │
-│  │  - Pause/Resume        │   │            │  └──────────────┘  │
-│  │  - Execute Commands    │   │            └─────────────────────┘
-│  └────────────────────────┘   │
-│  ┌────────────────────────┐   │
-│  │  Boilerplate Init      │   │
-│  │  - Next.js/React       │   │
-│  │  - Vue/Python/Flask    │   │
+│  │  Container Service     │   │            │  │File Locking  │  │
+│  │  - Assign/Release      │   │            │  │Broadcasting  │  │
+│  │  - Start/Stop          │   │            │  │Session Mgmt  │  │
+│  │  - Exec Commands       │   │            │  │Container Evt │  │
+│  └────────────────────────┘   │            │  └──────────────┘  │
+│  ┌────────────────────────┐   │            └─────────────────────┘
+│  │  Docker Utils          │   │
+│  │  - Pool/Port Mgmt      │   │
+│  │  - Health Checks       │   │
 │  └────────────────────────┘   │
 └────────────┬──────────────────┘
+             │
+┌────────────▼──────────────────────────────────────┐
+│              Container Pool Layer                  │
+│  ┌──────────────────────────────────────────────┐ │
+│  │        Container Pool Manager                 │ │
+│  │  ┌─────────┐ ┌─────────┐ ┌─────────┐        │ │
+│  │  │ Python  │ │ Next.js │ │ Node.js │        │ │
+│  │  │ (3 ready)│ │ (3 ready)│ │ (3 ready)│       │ │
+│  │  └─────────┘ └─────────┘ └─────────┘        │ │
+│  └──────────────────────────────────────────────┘ │
+│  ┌──────────────────────────────────────────────┐ │
+│  │      Background Jobs                          │ │
+│  │  - Pool Monitor (health checks, refill)       │ │
+│  │  - Idle Checker (pause inactive containers)   │ │
+│  └──────────────────────────────────────────────┘ │
+└────────────┬──────────────────────────────────────┘
              │
 ┌────────────▼──────────────────────────────────────┐
 │              Data Persistence Layer                │
 │  ┌──────────────────┐    ┌──────────────────┐    │
 │  │    MongoDB       │    │ File System      │    │
-│  │  - Users         │    │ /projects/       │    │
-│  │  - Teams         │    │   └─ proj-1/     │    │
-│  │  - Projects      │    │   └─ proj-2/     │    │
-│  │  - FileLocks     │    │   └─ ...         │    │
+│  │  - Users         │    │ /var/codex/      │    │
+│  │  - Teams         │    │   └─ projects/   │    │
+│  │  - Projects      │    │       └─ team1/  │    │
+│  │  - FileLocks     │    │           └─ p1/ │    │
 │  │  - Sessions      │    │                  │    │
+│  │  - ContainerPool │    │                  │    │
+│  │  - ContainerMaps │    │                  │    │
 │  └──────────────────┘    └──────────────────┘    │
 └───────────────────────────────────────────────────┘
              │
 ┌────────────▼──────────────────────────────────────┐
 │           Container Execution Layer                │
-│  ┌──────────────┐  ┌──────────────┐              │
-│  │ Container 1  │  │ Container 2  │  ...         │
-│  │ (Next.js)    │  │ (Python)     │              │
-│  │ Status: Run  │  │ Status: Paused│             │
-│  └──────────────┘  └──────────────┘              │
-│           Docker Engine                            │
+│  ┌───────────────────────────────────────────┐   │
+│  │           Assigned Containers              │   │
+│  │  ┌──────────────┐  ┌──────────────┐       │   │
+│  │  │ proj-abc123  │  │ proj-def456  │  ...  │   │
+│  │  │ (Next.js)    │  │ (Python)     │       │   │
+│  │  │ Port: 10001  │  │ Port: 10002  │       │   │
+│  │  │ Active       │  │ Paused       │       │   │
+│  │  └──────────────┘  └──────────────┘       │   │
+│  └───────────────────────────────────────────┘   │
+│           Docker Engine (codex-network)           │
 └───────────────────────────────────────────────────┘
 ```
 
@@ -115,25 +135,115 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
   - Handle reconnections
   - Auto-pause on disconnect
 
-### 5. Data Persistence Layer
+- **Container Events**:
+  - Start/stop container commands
+  - Status updates broadcast
+  - Command execution relay
+  - Log streaming
+
+### 5. Container Pool Layer
+- **Container Pool Manager**:
+  - Pre-warms containers for instant allocation
+  - Maintains configured pool size per type
+  - Handles container recycling
+  - Health monitoring and replacement
+  
+- **Container Service**:
+  - Assigns containers from pool to projects
+  - Manages container lifecycle (start/pause/stop)
+  - Handles file sync between host and container
+  - Executes commands in containers
+  
+- **Background Jobs**:
+  - **Pool Monitor**: Health checks, auto-refill
+  - **Idle Checker**: Pauses inactive containers
+
+### 6. Data Persistence Layer
 - **MongoDB Collections**:
   - `users`: User accounts and credentials
   - `teams`: Team information and members
   - `projects`: Project metadata and container info
   - `fileLocks`: Active file locks with TTL
   - `sessions`: Active WebSocket sessions
+  - `containerMappings`: Container-to-project assignments
+  - `containerPool`: Available pre-warmed containers
   
 - **File System**:
-  - Project directories under `/projects/`
-  - Bind-mounted to Docker containers
-  - Direct file I/O for performance
+  - Project directories under `/var/codex/projects/`
+  - Organized by team and project ID
+  - Synced to Docker containers
 
-### 6. Container Execution Layer
+### 7. Container Execution Layer
 - **Docker Engine**:
   - Isolated execution environments
   - Resource limits and quotas
-  - Network isolation
-  - Persistent storage via volumes
+  - Network isolation (codex-network)
+  - Pre-built images (python, nextjs, nodejs)
+
+## Container Pool Architecture
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                    Container Pool Manager                         │
+│                                                                   │
+│  ┌────────────────────────────────────────────────────────────┐ │
+│  │                    Available Pool                           │ │
+│  │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐          │ │
+│  │  │   Python    │ │   Next.js   │ │   Node.js   │          │ │
+│  │  │  Container  │ │  Container  │ │  Container  │          │ │
+│  │  │   (ready)   │ │   (ready)   │ │   (ready)   │          │ │
+│  │  └─────────────┘ └─────────────┘ └─────────────┘          │ │
+│  │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐          │ │
+│  │  │   Python    │ │   Next.js   │ │   Node.js   │          │ │
+│  │  │  Container  │ │  Container  │ │  Container  │          │ │
+│  │  │   (ready)   │ │   (ready)   │ │   (ready)   │          │ │
+│  │  └─────────────┘ └─────────────┘ └─────────────┘          │ │
+│  └────────────────────────────────────────────────────────────┘ │
+│                                                                   │
+│  Lifecycle:                                                       │
+│  ┌────────┐    ┌──────────┐    ┌────────┐    ┌──────────┐      │
+│  │ Create │───▶│  Ready   │───▶│ Assign │───▶│  Active  │      │
+│  └────────┘    └──────────┘    └────────┘    └──────────┘      │
+│                      ▲                              │            │
+│                      │         ┌───────────┐        │            │
+│                      └─────────│  Recycle  │◀───────┘            │
+│                                └───────────┘                     │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+### Container States
+| State | Description |
+|-------|-------------|
+| `ready` | In pool, available for assignment |
+| `active` | Assigned to project, running |
+| `paused` | No active sessions, container paused |
+| `idle` | Long idle, container stopped |
+| `recycling` | Being cleaned for return to pool |
+| `unhealthy` | Failed health checks |
+
+### Assignment Flow
+```
+1. Project created/user joins
+2. Request container from pool
+3. Pool returns ready container
+4. Copy project files to container
+5. Create container mapping in DB
+6. Update project with container info
+7. Container status → active
+8. Pool refills asynchronously
+```
+
+### Release Flow
+```
+1. User disconnects / project deleted
+2. Sync files from container to host
+3. Pause container (preserve state)
+4. If recycling enabled:
+   a. Reset container workspace
+   b. Return to pool as ready
+5. Remove container mapping
+6. Update project status
+```
 
 ## Data Flow
 

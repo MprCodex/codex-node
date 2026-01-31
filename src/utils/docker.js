@@ -1,6 +1,7 @@
-const { spawn, spawnSync } = require('child_process');
+const { spawn, spawnSync, execSync } = require('child_process');
 const fs = require('fs').promises;
 const path = require('path');
+const containerConfig = require('../config/containerConfig');
 
 class DockerUtils {
   /**
@@ -227,6 +228,547 @@ class DockerUtils {
 
     const result = spawnSync('docker', args);
     return result.status === 0;
+  }
+
+  // ============================================
+  // CONTAINER POOL MANAGEMENT METHODS
+  // ============================================
+
+  /**
+   * Create a pool container for a specific type
+   * @param {string} type - Container type (python|nextjs|nodejs)
+   * @param {string} containerName - Unique container name
+   * @param {number} hostPort - Host port to bind
+   * @returns {Promise<Object>} Container details
+   */
+  static async createPoolContainer(type, containerName, hostPort) {
+    return new Promise((resolve, reject) => {
+      const config = containerConfig.getConfig(type);
+      const imageName = containerConfig.getImage(type);
+      const internalPort = config.exposedPorts[0];
+
+      const args = [
+        'run',
+        '-d',
+        '--name', containerName,
+        '-w', config.workDir,
+        '-p', `${hostPort}:${internalPort}`,
+        '--network', containerConfig.network.networkName,
+        '--memory', containerConfig.resourceLimits.memory,
+        '--cpus', containerConfig.resourceLimits.cpus,
+        '--restart', 'unless-stopped'
+      ];
+
+      // Add environment variables
+      if (config.environment) {
+        Object.entries(config.environment).forEach(([key, value]) => {
+          args.push('-e', `${key}=${value}`);
+        });
+      }
+
+      // Add the image and keep-alive command
+      args.push(imageName);
+      args.push('tail', '-f', '/dev/null');
+
+      console.log(`Creating pool container: ${containerName} (${type})`);
+      
+      const runProcess = spawn('docker', args);
+
+      let containerId = '';
+      let stderr = '';
+
+      runProcess.stdout.on('data', (data) => {
+        containerId += data.toString().trim();
+      });
+
+      runProcess.stderr.on('data', (data) => {
+        stderr += data.toString();
+      });
+
+      runProcess.on('close', (code) => {
+        if (code === 0 && containerId) {
+          console.log(`Pool container created: ${containerName} (ID: ${containerId.substring(0, 12)})`);
+          resolve({
+            containerId: containerId.substring(0, 12),
+            containerName,
+            type,
+            hostPort,
+            internalPorts: config.exposedPorts,
+            imageName
+          });
+        } else {
+          reject(new Error(`Failed to create pool container: ${stderr}`));
+        }
+      });
+    });
+  }
+
+  /**
+   * Assign a container to a project by mounting the project directory
+   * @param {string} containerId - Container ID
+   * @param {string} projectPath - Host path to project directory
+   * @returns {Promise<void>}
+   */
+  static async assignContainerToProject(containerId, projectPath) {
+    // For bind mounts, we need to use docker cp or recreate with volume
+    // Since container is already running, we'll copy files and set up workspace
+    return new Promise(async (resolve, reject) => {
+      try {
+        // Ensure project directory exists
+        await fs.mkdir(projectPath, { recursive: true });
+
+        // Copy project files to container workspace
+        const copyProcess = spawnSync('docker', [
+          'cp',
+          `${projectPath}/.`,
+          `${containerId}:/workspace/`
+        ]);
+
+        if (copyProcess.status !== 0) {
+          console.warn(`Copy to container warning: ${copyProcess.stderr?.toString()}`);
+        }
+
+        console.log(`Container ${containerId} assigned to project at ${projectPath}`);
+        resolve();
+      } catch (error) {
+        reject(new Error(`Failed to assign container to project: ${error.message}`));
+      }
+    });
+  }
+
+  /**
+   * Sync files from container back to host project directory
+   * @param {string} containerId - Container ID
+   * @param {string} projectPath - Host path to project directory
+   * @returns {Promise<void>}
+   */
+  static async syncContainerToHost(containerId, projectPath) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const copyProcess = spawnSync('docker', [
+          'cp',
+          `${containerId}:/workspace/.`,
+          projectPath
+        ]);
+
+        if (copyProcess.status !== 0) {
+          const stderr = copyProcess.stderr?.toString();
+          if (stderr && !stderr.includes('No such container')) {
+            console.warn(`Sync from container warning: ${stderr}`);
+          }
+        }
+
+        console.log(`Container ${containerId} synced to ${projectPath}`);
+        resolve();
+      } catch (error) {
+        reject(new Error(`Failed to sync container to host: ${error.message}`));
+      }
+    });
+  }
+
+  /**
+   * Reset container workspace (clean for reuse)
+   * @param {string} containerId - Container ID
+   * @returns {Promise<void>}
+   */
+  static async resetContainer(containerId) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        // Clear workspace directory
+        const result = await this.execInContainer(containerId, 'rm -rf /workspace/* /workspace/.*  2>/dev/null || true');
+        
+        console.log(`Container ${containerId} workspace reset`);
+        resolve();
+      } catch (error) {
+        reject(new Error(`Failed to reset container: ${error.message}`));
+      }
+    });
+  }
+
+  /**
+   * Recycle a container (stop, reset, and return to pool)
+   * @param {string} containerId - Container ID
+   * @returns {Promise<void>}
+   */
+  static async recycleContainer(containerId) {
+    try {
+      // Ensure container is running
+      const status = await this.getContainerStatus(containerId);
+      
+      if (status === 'paused') {
+        await this.unpauseContainer(containerId);
+      } else if (status === 'exited' || status === 'stopped') {
+        await this.startContainer(containerId);
+      }
+
+      // Reset workspace
+      await this.resetContainer(containerId);
+
+      console.log(`Container ${containerId} recycled successfully`);
+    } catch (error) {
+      throw new Error(`Failed to recycle container: ${error.message}`);
+    }
+  }
+
+  /**
+   * Release a container from a project (prepare for recycling)
+   * @param {string} containerId - Container ID
+   * @param {string} projectPath - Host path to sync before release
+   * @returns {Promise<void>}
+   */
+  static async releaseContainer(containerId, projectPath) {
+    try {
+      // Sync files back to host
+      if (projectPath) {
+        await this.syncContainerToHost(containerId, projectPath);
+      }
+
+      // Pause the container
+      const status = await this.getContainerStatus(containerId);
+      if (status === 'running') {
+        await this.pauseContainer(containerId);
+      }
+
+      console.log(`Container ${containerId} released`);
+    } catch (error) {
+      throw new Error(`Failed to release container: ${error.message}`);
+    }
+  }
+
+  // ============================================
+  // PORT MANAGEMENT METHODS
+  // ============================================
+
+  /**
+   * Find an available port on the host
+   * @param {number} startPort - Starting port to search from
+   * @returns {Promise<number>} Available port
+   */
+  static async findAvailablePort(startPort = null) {
+    const start = startPort || containerConfig.portAllocation.startPort;
+    const end = containerConfig.portAllocation.endPort;
+    const reserved = containerConfig.portAllocation.reservedPorts;
+
+    // Get currently used ports
+    const usedPorts = await this.getUsedPorts();
+
+    for (let port = start; port <= end; port++) {
+      if (!usedPorts.includes(port) && !reserved.includes(port)) {
+        // Double-check port is available
+        if (await this.isPortAvailable(port)) {
+          return port;
+        }
+      }
+    }
+
+    throw new Error(`No available ports in range ${start}-${end}`);
+  }
+
+  /**
+   * Get all ports currently used by Docker containers
+   * @returns {Promise<number[]>} Array of used ports
+   */
+  static async getUsedPorts() {
+    return new Promise((resolve) => {
+      const result = spawnSync('docker', [
+        'ps',
+        '--format', '{{.Ports}}'
+      ]);
+
+      if (result.status !== 0) {
+        resolve([]);
+        return;
+      }
+
+      const output = result.stdout.toString();
+      const ports = [];
+      
+      // Parse port mappings like "0.0.0.0:10001->3000/tcp"
+      const portRegex = /(\d+)->(\d+)/g;
+      let match;
+      
+      while ((match = portRegex.exec(output)) !== null) {
+        ports.push(parseInt(match[1]));
+      }
+
+      resolve(ports);
+    });
+  }
+
+  /**
+   * Check if a port is available on the host
+   * @param {number} port - Port to check
+   * @returns {Promise<boolean>} True if available
+   */
+  static async isPortAvailable(port) {
+    return new Promise((resolve) => {
+      try {
+        const result = execSync(`lsof -i:${port} || true`, { encoding: 'utf8' });
+        resolve(result.trim() === '');
+      } catch {
+        resolve(true);
+      }
+    });
+  }
+
+  /**
+   * Get port mappings for a container
+   * @param {string} containerId - Container ID
+   * @returns {Promise<Object>} Port mappings { hostPort: containerPort }
+   */
+  static async getContainerPorts(containerId) {
+    return new Promise((resolve) => {
+      const result = spawnSync('docker', [
+        'port',
+        containerId
+      ]);
+
+      if (result.status !== 0) {
+        resolve({});
+        return;
+      }
+
+      const output = result.stdout.toString();
+      const ports = {};
+      
+      // Parse output like "3000/tcp -> 0.0.0.0:10001"
+      const lines = output.trim().split('\n');
+      lines.forEach(line => {
+        const match = line.match(/(\d+)\/\w+\s+->\s+[\d.]+:(\d+)/);
+        if (match) {
+          ports[parseInt(match[2])] = parseInt(match[1]);
+        }
+      });
+
+      resolve(ports);
+    });
+  }
+
+  // ============================================
+  // CONTAINER METRICS & HEALTH METHODS
+  // ============================================
+
+  /**
+   * Get container resource metrics (CPU, memory)
+   * @param {string} containerId - Container ID
+   * @returns {Promise<Object>} Container metrics
+   */
+  static async getContainerMetrics(containerId) {
+    return new Promise((resolve) => {
+      const result = spawnSync('docker', [
+        'stats',
+        '--no-stream',
+        '--format', '{{json .}}',
+        containerId
+      ]);
+
+      if (result.status !== 0) {
+        resolve(null);
+        return;
+      }
+
+      try {
+        const metrics = JSON.parse(result.stdout.toString());
+        resolve({
+          cpuPercentage: parseFloat(metrics.CPUPerc?.replace('%', '') || 0),
+          memoryUsage: metrics.MemUsage || '0B / 0B',
+          memoryPercentage: parseFloat(metrics.MemPerc?.replace('%', '') || 0),
+          networkIO: metrics.NetIO || '0B / 0B',
+          blockIO: metrics.BlockIO || '0B / 0B',
+          pids: parseInt(metrics.PIDs || 0)
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  /**
+   * Check container health status
+   * @param {string} containerId - Container ID
+   * @returns {Promise<Object>} Health status
+   */
+  static async checkContainerHealth(containerId) {
+    const status = await this.getContainerStatus(containerId);
+    const metrics = await this.getContainerMetrics(containerId);
+    
+    const health = {
+      containerId,
+      status,
+      isHealthy: status === 'running',
+      isResponsive: false,
+      metrics
+    };
+
+    // Check if container is responsive by running a simple command
+    if (status === 'running') {
+      try {
+        const result = await this.execInContainer(containerId, 'echo "health"');
+        health.isResponsive = result.code === 0 && result.stdout.trim() === 'health';
+      } catch {
+        health.isResponsive = false;
+      }
+    }
+
+    return health;
+  }
+
+  /**
+   * Warmup a container by pre-loading common operations
+   * @param {string} containerId - Container ID
+   * @param {string} type - Container type (python|nextjs|nodejs)
+   * @returns {Promise<void>}
+   */
+  static async warmupContainer(containerId, type) {
+    const warmupCommands = {
+      python: [
+        'python -c "import flask; import fastapi; print(\'OK\')"'
+      ],
+      nextjs: [
+        'node -e "console.log(\'OK\')"'
+      ],
+      nodejs: [
+        'node -e "console.log(\'OK\')"'
+      ]
+    };
+
+    const commands = warmupCommands[type] || [];
+    
+    for (const cmd of commands) {
+      try {
+        await this.execInContainer(containerId, cmd);
+      } catch (error) {
+        console.warn(`Warmup command failed: ${cmd}`, error.message);
+      }
+    }
+
+    console.log(`Container ${containerId} warmed up (${type})`);
+  }
+
+  // ============================================
+  // UTILITY METHODS
+  // ============================================
+
+  /**
+   * List all containers matching a name pattern
+   * @param {string} namePattern - Container name pattern
+   * @returns {Promise<Array>} Array of container info
+   */
+  static async listContainers(namePattern = '') {
+    return new Promise((resolve) => {
+      const args = [
+        'ps',
+        '-a',
+        '--format', '{{json .}}'
+      ];
+
+      if (namePattern) {
+        args.push('--filter', `name=${namePattern}`);
+      }
+
+      const result = spawnSync('docker', args);
+
+      if (result.status !== 0) {
+        resolve([]);
+        return;
+      }
+
+      const output = result.stdout.toString().trim();
+      if (!output) {
+        resolve([]);
+        return;
+      }
+
+      const containers = output.split('\n').map(line => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      }).filter(Boolean);
+
+      resolve(containers);
+    });
+  }
+
+  /**
+   * Check if Docker is available and running
+   * @returns {Promise<boolean>}
+   */
+  static async isDockerAvailable() {
+    return new Promise((resolve) => {
+      const result = spawnSync('docker', ['info']);
+      resolve(result.status === 0);
+    });
+  }
+
+  /**
+   * Create Docker network if it doesn't exist
+   * @param {string} networkName - Network name
+   * @returns {Promise<void>}
+   */
+  static async ensureNetworkExists(networkName = null) {
+    const network = networkName || containerConfig.network.networkName;
+    
+    return new Promise((resolve, reject) => {
+      // Check if network exists
+      const inspectResult = spawnSync('docker', ['network', 'inspect', network]);
+      
+      if (inspectResult.status === 0) {
+        resolve(); // Network exists
+        return;
+      }
+
+      // Create network
+      const createResult = spawnSync('docker', [
+        'network', 'create',
+        '--driver', 'bridge',
+        network
+      ]);
+
+      if (createResult.status === 0) {
+        console.log(`Docker network created: ${network}`);
+        resolve();
+      } else {
+        reject(new Error(`Failed to create network: ${createResult.stderr?.toString()}`));
+      }
+    });
+  }
+
+  /**
+   * Pull a Docker image if not present locally
+   * @param {string} imageName - Image name with tag
+   * @returns {Promise<void>}
+   */
+  static async ensureImageExists(imageName) {
+    return new Promise((resolve, reject) => {
+      // Check if image exists
+      const inspectResult = spawnSync('docker', ['image', 'inspect', imageName]);
+      
+      if (inspectResult.status === 0) {
+        resolve(); // Image exists
+        return;
+      }
+
+      // Pull image
+      console.log(`Pulling Docker image: ${imageName}`);
+      const pullProcess = spawn('docker', ['pull', imageName]);
+
+      let stderr = '';
+
+      pullProcess.stderr.on('data', (data) => {
+        stderr += data.toString();
+      });
+
+      pullProcess.on('close', (code) => {
+        if (code === 0) {
+          console.log(`Image pulled: ${imageName}`);
+          resolve();
+        } else {
+          reject(new Error(`Failed to pull image ${imageName}: ${stderr}`));
+        }
+      });
+    });
   }
 }
 
