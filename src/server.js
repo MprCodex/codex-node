@@ -4,10 +4,11 @@ const http = require('http');
 const socketIo = require('socket.io');
 const cors = require('cors');
 const helmet = require('helmet');
-const { connectDB } = require('./config/database');
+const { connectDB, closeDB } = require('./config/database');
 const { initializeSocketHandlers } = require('./sockets');
-const errorHandler = require('./middleware/errorHandler');
+const { errorHandler, notFoundHandler, requestLogger } = require('./middleware/errorHandler');
 const { Models } = require('./models');
+const { serverLogger: log } = require('./utils/logger');
 
 // Import routes
 const authRoutes = require('./routes/auth.routes');
@@ -20,6 +21,11 @@ const containerRoutes = require('./routes/container.routes');
 const containerPool = require('./utils/containerPool');
 const poolMonitor = require('./jobs/containerPoolMonitor');
 const idleCheck = require('./jobs/containerIdleCheck');
+const resourceMonitor = require('./jobs/resourceMonitor');
+
+// Import new services
+const portManager = require('./utils/portManager');
+const terminalService = require('./services/terminalService');
 
 const app = express();
 const server = http.createServer(app);
@@ -39,24 +45,35 @@ app.use(cors({
   origin: process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:5173'],
   credentials: true
 }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// Request logging middleware
-app.use((req, res, next) => {
-  console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
-  console.log('Headers:', req.headers);
-  console.log('Body:', req.body);
-  next();
-});
+// Request logging middleware (only in development or if enabled)
+if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_REQUEST_LOGGING === 'true') {
+  app.use(requestLogger);
+}
 
 // Health check endpoint
-app.get('/health', (req, res) => {
-  res.json({ 
-    status: 'ok', 
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime()
-  });
+app.get('/health', async (req, res) => {
+  try {
+    const portStats = portManager.getStats();
+    const systemStats = await resourceMonitor.getSystemStats();
+
+    res.json({ 
+      status: 'ok', 
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+      ports: portStats,
+      system: systemStats
+    });
+  } catch (error) {
+    res.json({
+      status: 'ok',
+      timestamp: new Date().toISOString(),
+      uptime: process.uptime(),
+      error: error.message
+    });
+  }
 });
 
 // API Routes
@@ -66,10 +83,8 @@ app.use('/api/teams', teamRoutes);
 app.use('/api/files', fileRoutes);
 app.use('/api/containers', containerRoutes);
 
-// 404 handler
-app.use((req, res) => {
-  res.status(404).json({ error: 'Route not found' });
-});
+// 404 handler for undefined routes
+app.use(notFoundHandler);
 
 // Error handling middleware (must be last)
 app.use(errorHandler);
@@ -84,83 +99,115 @@ const startServer = async () => {
   try {
     // Connect to MongoDB
     await connectDB();
-    console.log('✓ Database connected');
+    log.success('Database connected');
 
-    // Initialize container indexes
+    // Initialize all database indexes
+    await Models.initializeIndexes();
+    log.success('Database indexes initialized');
+
+    // Initialize container indexes (legacy support)
     await Models.initializeContainerIndexes();
-    console.log('✓ Container indexes initialized');
+    log.success('Container indexes initialized');
+
+    // Initialize port manager
+    await portManager.initialize();
+    log.success('Port manager initialized');
 
     // Initialize container pool (optional - can be enabled in production)
     if (process.env.ENABLE_CONTAINER_POOL === 'true') {
       try {
         await containerPool.initialize();
-        console.log('✓ Container pool initialized');
+        log.success('Container pool initialized');
 
         // Start background jobs
         poolMonitor.start();
         idleCheck.start();
-        console.log('✓ Background jobs started');
+        log.success('Background jobs started');
       } catch (containerError) {
-        console.warn('⚠ Container pool initialization failed:', containerError.message);
-        console.warn('⚠ Container features will be limited. Ensure Docker is running and images are built.');
+        log.warn('Container pool initialization failed:', containerError);
+        log.warn('Container features will be limited. Ensure Docker is running and images are built.');
       }
     } else {
-      console.log('ℹ Container pool disabled. Set ENABLE_CONTAINER_POOL=true to enable.');
+      log.info('Container pool disabled. Set ENABLE_CONTAINER_POOL=true to enable.');
     }
+
+    // Start resource monitor (always enabled)
+    resourceMonitor.start();
+    log.success('Resource monitor started');
+
+    // Initialize terminal service indexes
+    await terminalService.initializeIndexes();
+    await resourceMonitor.initializeIndexes();
+    log.success('Service indexes initialized');
 
     // Start listening
     server.listen(PORT, () => {
-      console.log(`✓ Server running on port ${PORT}`);
-      console.log(`✓ Environment: ${process.env.NODE_ENV || 'development'}`);
+      log.success(`Server running on port ${PORT}`);
+      log.info(`Environment: ${process.env.NODE_ENV || 'development'}`);
+      log.info(`Projects base path: ${process.env.PROJECTS_BASE_PATH || '/projects'}`);
     });
   } catch (error) {
-    console.error('Failed to start server:', error);
+    log.error('Failed to start server:', error);
     process.exit(1);
   }
 };
 
 // Graceful shutdown
 const gracefulShutdown = async (signal) => {
-  console.log(`\n${signal} received. Shutting down gracefully...`);
+  log.info(`${signal} received. Shutting down gracefully...`);
   
   // Stop background jobs
+  resourceMonitor.stop();
+  log.success('Resource monitor stopped');
+
   if (process.env.ENABLE_CONTAINER_POOL === 'true') {
     poolMonitor.stop();
     idleCheck.stop();
-    console.log('✓ Background jobs stopped');
+    log.success('Container pool jobs stopped');
   }
+
+  // Cleanup terminal sessions
+  terminalService.cleanup();
+  log.success('Terminal sessions cleaned up');
   
   // Close server
   server.close(async () => {
-    console.log('✓ HTTP server closed');
+    log.success('HTTP server closed');
+    
+    // Cleanup port manager
+    try {
+      await portManager.cleanup();
+      log.success('Port manager cleaned up');
+    } catch (error) {
+      log.error('Error cleaning up port manager:', error);
+    }
     
     // Cleanup container pool if enabled
     if (process.env.ENABLE_CONTAINER_POOL === 'true') {
       try {
-        console.log('Cleaning up container pool...');
+        log.info('Cleaning up container pool...');
         await containerPool.cleanup();
-        console.log('✓ Container pool cleaned up');
+        log.success('Container pool cleaned up');
       } catch (error) {
-        console.error('Error cleaning up container pool:', error.message);
+        log.error('Error cleaning up container pool:', error);
       }
     }
     
     // Close database connection
     try {
-      const { closeDB } = require('./config/database');
       await closeDB();
-      console.log('✓ Database connection closed');
+      log.success('Database connection closed');
     } catch (error) {
-      console.error('Error closing database:', error.message);
+      log.error('Error closing database:', error);
     }
     
-    console.log('✓ Server shutdown complete');
+    log.success('Server shutdown complete');
     process.exit(0);
   });
   
   // Force exit after 30 seconds
   setTimeout(() => {
-    console.error('⚠ Forced shutdown after timeout');
+    log.error('Forced shutdown after timeout');
     process.exit(1);
   }, 30000);
 };

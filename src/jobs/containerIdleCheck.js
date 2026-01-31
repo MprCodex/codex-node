@@ -7,6 +7,9 @@ const containerConfig = require('../config/containerConfig');
 const containerService = require('../services/containerService');
 const DockerUtils = require('../utils/docker');
 const { Models } = require('../models');
+const { createLogger } = require('../utils/logger');
+
+const log = createLogger('IdleCheck');
 
 class ContainerIdleCheck {
   constructor() {
@@ -22,14 +25,14 @@ class ContainerIdleCheck {
    */
   start() {
     if (this.isRunning) {
-      console.log('Container idle checker already running');
+      log.warn('Container idle checker already running');
       return;
     }
 
     this.isRunning = true;
     this.interval = setInterval(() => this.run(), this.checkInterval);
     
-    console.log(`Container idle checker started (interval: ${this.checkInterval}ms, timeout: ${this.idleTimeout}ms)`);
+    log.info(`Container idle checker started (interval: ${this.checkInterval}ms, timeout: ${this.idleTimeout}ms)`);
   }
 
   /**
@@ -46,7 +49,7 @@ class ContainerIdleCheck {
     }
 
     this.isRunning = false;
-    console.log('Container idle checker stopped');
+    log.info('Container idle checker stopped');
   }
 
   /**
@@ -54,7 +57,7 @@ class ContainerIdleCheck {
    */
   async run() {
     try {
-      console.log('[Idle Check] Running idle container check...');
+      log.debug('Running idle container check...');
       
       // 1. Find containers with lastActivity > idle threshold
       const idleContainers = await this.findIdleContainers();
@@ -69,10 +72,10 @@ class ContainerIdleCheck {
       await this.stopPausedContainers(containersToProcess.toStop);
       
       // Log summary
-      console.log(`[Idle Check] Paused: ${containersToProcess.toPause.length}, Stopped: ${containersToProcess.toStop.length}`);
+      log.debug(`Paused: ${containersToProcess.toPause.length}, Stopped: ${containersToProcess.toStop.length}`);
       
     } catch (error) {
-      console.error('[Idle Check] Error:', error.message);
+      log.error(`Error: ${error.message}`);
     }
   }
 
@@ -144,13 +147,13 @@ class ContainerIdleCheck {
         const dockerStatus = await DockerUtils.getContainerStatus(container.containerId);
         
         if (dockerStatus === 'running') {
-          console.log(`[Idle Check] Pausing idle container: ${container.containerId} (project: ${container.projectId})`);
+          log.info(`Pausing idle container: ${container.containerId} (project: ${container.projectId})`);
           
           // Sync files before pausing
           try {
             await containerService.syncProjectFiles(container.projectId);
           } catch (syncError) {
-            console.warn(`[Idle Check] File sync warning:`, syncError.message);
+            log.warn(`File sync warning: ${syncError.message}`);
           }
           
           await DockerUtils.pauseContainer(container.containerId);
@@ -166,7 +169,7 @@ class ContainerIdleCheck {
           );
         }
       } catch (error) {
-        console.error(`[Idle Check] Error pausing container ${container.containerId}:`, error.message);
+        log.error(`Error pausing container ${container.containerId}: ${error.message}`);
       }
     }
   }
@@ -186,7 +189,7 @@ class ContainerIdleCheck {
         }
         
         if (dockerStatus && dockerStatus !== 'exited') {
-          console.log(`[Idle Check] Stopping long-paused container: ${container.containerId} (project: ${container.projectId})`);
+          log.info(`Stopping long-paused container: ${container.containerId} (project: ${container.projectId})`);
           
           await DockerUtils.stopContainer(container.containerId);
           
@@ -201,7 +204,7 @@ class ContainerIdleCheck {
           );
         }
       } catch (error) {
-        console.error(`[Idle Check] Error stopping container ${container.containerId}:`, error.message);
+        log.error(`Error stopping container ${container.containerId}: ${error.message}`);
       }
     }
   }

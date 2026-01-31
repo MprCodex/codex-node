@@ -7,6 +7,9 @@ const containerPool = require('../utils/containerPool');
 const containerConfig = require('../config/containerConfig');
 const DockerUtils = require('../utils/docker');
 const { Models } = require('../models');
+const { createLogger } = require('../utils/logger');
+
+const log = createLogger('PoolMonitor');
 
 class ContainerPoolMonitor {
   constructor() {
@@ -20,18 +23,18 @@ class ContainerPoolMonitor {
    */
   start() {
     if (this.isRunning) {
-      console.log('Container pool monitor already running');
+      log.warn('Container pool monitor already running');
       return;
     }
 
     this.isRunning = true;
     this.interval = setInterval(() => this.run(), this.checkInterval);
     
-    console.log(`Container pool monitor started (interval: ${this.checkInterval}ms)`);
+    log.info(`Container pool monitor started (interval: ${this.checkInterval}ms)`);
     
     // Run initial check
     this.run().catch(err => {
-      console.error('Initial pool monitor run failed:', err.message);
+      log.error(`Initial pool monitor run failed: ${err.message}`);
     });
   }
 
@@ -49,7 +52,7 @@ class ContainerPoolMonitor {
     }
 
     this.isRunning = false;
-    console.log('Container pool monitor stopped');
+    log.info('Container pool monitor stopped');
   }
 
   /**
@@ -57,7 +60,7 @@ class ContainerPoolMonitor {
    */
   async run() {
     try {
-      console.log('[Pool Monitor] Running health check...');
+      log.debug('Running health check...');
       
       // 1. Check pool size for each type
       const stats = await this.checkPoolSizes();
@@ -72,7 +75,7 @@ class ContainerPoolMonitor {
       await this.logPoolStatistics();
       
     } catch (error) {
-      console.error('[Pool Monitor] Error:', error.message);
+      log.error(`Error: ${error.message}`);
     }
   }
 
@@ -95,7 +98,7 @@ class ContainerPoolMonitor {
       };
       
       if (stats[type].deficit > 0) {
-        console.log(`[Pool Monitor] ${type} pool below target: ${currentSize}/${targetSize}`);
+        log.warn(`${type} pool below target: ${currentSize}/${targetSize}`);
       }
     }
     
@@ -117,7 +120,7 @@ class ContainerPoolMonitor {
           const newFailures = (container.healthCheckFailures || 0) + 1;
           
           if (newFailures >= 3) {
-            console.log(`[Pool Monitor] Removing unhealthy container: ${container.containerId}`);
+            log.warn(`Removing unhealthy container: ${container.containerId}`);
             
             await Models.containerPool().deleteOne({ containerId: container.containerId });
             await DockerUtils.removeContainer(container.containerId, true).catch(() => {});
@@ -152,12 +155,12 @@ class ContainerPoolMonitor {
           }
         }
       } catch (error) {
-        console.error(`[Pool Monitor] Error checking container ${container.containerId}:`, error.message);
+        log.error(`Error checking container ${container.containerId}: ${error.message}`);
       }
     }
     
     if (removedCount > 0) {
-      console.log(`[Pool Monitor] Removed ${removedCount} unhealthy containers`);
+      log.info(`Removed ${removedCount} unhealthy containers`);
     }
     
     return removedCount;
@@ -172,12 +175,12 @@ class ContainerPoolMonitor {
       const typeStats = stats[type];
       
       if (typeStats.deficit > 0) {
-        console.log(`[Pool Monitor] Refilling ${type} pool with ${typeStats.deficit} containers`);
+        log.info(`Refilling ${type} pool with ${typeStats.deficit} containers`);
         
         try {
           await containerPool.refillPool(type);
         } catch (error) {
-          console.error(`[Pool Monitor] Failed to refill ${type} pool:`, error.message);
+          log.error(`Failed to refill ${type} pool: ${error.message}`);
         }
       }
     }
@@ -189,7 +192,7 @@ class ContainerPoolMonitor {
   async logPoolStatistics() {
     const stats = await containerPool.getPoolStats();
     
-    console.log('[Pool Monitor] Statistics:', JSON.stringify({
+    log.debug(`Statistics: ${JSON.stringify({
       total: stats.total,
       healthy: stats.health.healthy,
       unhealthy: stats.health.unhealthy,
@@ -198,7 +201,7 @@ class ContainerPoolMonitor {
         ready: data.ready,
         target: data.target
       }))
-    }));
+    })}`);
   }
 
   /**

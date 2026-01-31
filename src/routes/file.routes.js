@@ -1,16 +1,110 @@
 const express = require('express');
 const fs = require('fs').promises;
 const path = require('path');
-const { body, validationResult } = require('express-validator');
+const { body, query, validationResult } = require('express-validator');
 const { authMiddleware } = require('../middleware/auth');
 const { verifyProjectAccess } = require('../middleware/teamAuth');
+const { Models } = require('../models');
+const { fileLogger: log } = require('../utils/logger');
 
 const router = express.Router();
 
 // All routes require authentication
 router.use(authMiddleware);
 
+// ============================================
+// Constants
+// ============================================
+
 const PROJECTS_BASE_PATH = process.env.PROJECTS_BASE_PATH || '/projects';
+const MAX_FILE_SIZE_BYTES = parseInt(process.env.MAX_FILE_SIZE_BYTES) || 10 * 1024 * 1024; // 10 MB
+const MAX_TREE_DEPTH = parseInt(process.env.MAX_TREE_DEPTH) || 15;
+const IGNORED_DIRS = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', 'venv', '.venv', 'env'];
+const IGNORED_FILES = ['.DS_Store', 'Thumbs.db'];
+
+// ============================================
+// Helper Functions
+// ============================================
+
+/**
+ * Validates and resolves a file path, preventing directory traversal
+ * @param {string} projectId - Project ID
+ * @param {string} filepath - User-provided filepath
+ * @returns {{valid: boolean, fullPath: string, safePath: string, projectDir: string, error?: string}}
+ */
+function validateFilePath(projectId, filepath) {
+  if (!filepath || typeof filepath !== 'string') {
+    return { valid: false, error: 'Filepath is required' };
+  }
+
+  // Normalize and clean the path
+  const normalizedPath = path.normalize(filepath)
+    .replace(/^(\.\.([\\/]|$))+/, '')  // Remove leading ../
+    .replace(/\\/g, '/');              // Normalize slashes
+
+  // Resolve absolute paths
+  const projectDir = path.resolve(PROJECTS_BASE_PATH, projectId);
+  const fullPath = path.resolve(projectDir, normalizedPath);
+
+  // Security check: ensure resolved path is within project directory
+  if (!fullPath.startsWith(projectDir + path.sep) && fullPath !== projectDir) {
+    return { valid: false, error: 'Invalid file path: access denied' };
+  }
+
+  // Additional checks for dangerous patterns
+  if (/\0/.test(filepath)) {
+    return { valid: false, error: 'Invalid file path: forbidden pattern' };
+  }
+
+  return {
+    valid: true,
+    fullPath,
+    safePath: normalizedPath,
+    projectDir
+  };
+}
+
+/**
+ * Check if user has lock on the file
+ * @param {string} projectId - Project ID
+ * @param {string} filepath - File path
+ * @param {string} userId - User ID
+ * @returns {Promise<boolean>}
+ */
+async function userHasFileLock(projectId, filepath, userId) {
+  const lock = await Models.fileLocks().findOne({
+    projectId,
+    filename: filepath,
+    lockedBy: String(userId)
+  });
+  return !!lock;
+}
+
+/**
+ * Handle common file operation errors
+ */
+function handleFileError(error, res, operation) {
+  log.error(`${operation} error: ${error.message}`);
+
+  switch (error.code) {
+    case 'ENOENT':
+      return res.status(404).json({ error: 'File or directory not found' });
+    case 'EACCES':
+      return res.status(403).json({ error: 'Permission denied' });
+    case 'EISDIR':
+      return res.status(400).json({ error: 'Expected file but found directory' });
+    case 'ENOTDIR':
+      return res.status(400).json({ error: 'Expected directory but found file' });
+    case 'ENOSPC':
+      return res.status(507).json({ error: 'No space left on device' });
+    default:
+      return res.status(500).json({ error: `Failed to ${operation}` });
+  }
+}
+
+// ============================================
+// Routes
+// ============================================
 
 /**
  * GET /api/files/:projectId/tree
@@ -19,14 +113,20 @@ const PROJECTS_BASE_PATH = process.env.PROJECTS_BASE_PATH || '/projects';
 router.get('/:projectId/tree', verifyProjectAccess, async (req, res) => {
   try {
     const { project } = req;
-    const projectDir = path.join(PROJECTS_BASE_PATH, project.projectId);
+    const projectDir = path.resolve(PROJECTS_BASE_PATH, project.projectId);
 
-    const tree = await buildFileTree(projectDir, '');
+    // Verify project directory exists
+    try {
+      await fs.access(projectDir);
+    } catch {
+      return res.status(404).json({ error: 'Project directory not found' });
+    }
+
+    const tree = await buildFileTree(projectDir, '', 0);
 
     res.json({ tree });
   } catch (error) {
-    console.error('Get file tree error:', error);
-    res.status(500).json({ error: 'Failed to get file tree' });
+    handleFileError(error, res, 'get file tree');
   }
 });
 
@@ -34,36 +134,48 @@ router.get('/:projectId/tree', verifyProjectAccess, async (req, res) => {
  * GET /api/files/:projectId/read
  * Read a file's content
  */
-router.get('/:projectId/read', verifyProjectAccess, async (req, res) => {
+router.get('/:projectId/read', verifyProjectAccess, [
+  query('filepath').notEmpty().withMessage('Filepath is required')
+], async (req, res) => {
   try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
     const { project } = req;
     const { filepath } = req.query;
 
-    if (!filepath) {
-      return res.status(400).json({ error: 'Filepath is required' });
+    // Validate path
+    const pathResult = validateFilePath(project.projectId, filepath);
+    if (!pathResult.valid) {
+      return res.status(403).json({ error: pathResult.error });
     }
 
-    // Security: prevent path traversal
-    const safePath = path.normalize(filepath).replace(/^(\.\.(\/|\\|$))+/, '');
-    const fullPath = path.join(PROJECTS_BASE_PATH, project.projectId, safePath);
-
-    // Verify path is within project directory
-    if (!fullPath.startsWith(path.join(PROJECTS_BASE_PATH, project.projectId))) {
-      return res.status(403).json({ error: 'Invalid file path' });
+    // Check file size before reading (prevent memory issues)
+    const stats = await fs.stat(pathResult.fullPath);
+    
+    if (stats.isDirectory()) {
+      return res.status(400).json({ error: 'Cannot read directory as file' });
     }
 
-    const content = await fs.readFile(fullPath, 'utf-8');
+    if (stats.size > MAX_FILE_SIZE_BYTES) {
+      return res.status(413).json({ 
+        error: 'File too large to read',
+        maxSize: MAX_FILE_SIZE_BYTES,
+        actualSize: stats.size
+      });
+    }
+
+    const content = await fs.readFile(pathResult.fullPath, 'utf-8');
 
     res.json({
-      filepath: safePath,
-      content
+      filepath: pathResult.safePath,
+      content,
+      size: stats.size
     });
   } catch (error) {
-    if (error.code === 'ENOENT') {
-      return res.status(404).json({ error: 'File not found' });
-    }
-    console.error('Read file error:', error);
-    res.status(500).json({ error: 'Failed to read file' });
+    handleFileError(error, res, 'read file');
   }
 });
 
@@ -72,8 +184,8 @@ router.get('/:projectId/read', verifyProjectAccess, async (req, res) => {
  * Write content to a file
  */
 router.post('/:projectId/write', verifyProjectAccess, [
-  body('filepath').notEmpty(),
-  body('content').exists()
+  body('filepath').notEmpty().withMessage('Filepath is required'),
+  body('content').exists().withMessage('Content is required')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -82,30 +194,61 @@ router.post('/:projectId/write', verifyProjectAccess, [
     }
 
     const { project } = req;
+    const { userId } = req.user;
     const { filepath, content } = req.body;
 
-    // Security: prevent path traversal
-    const safePath = path.normalize(filepath).replace(/^(\.\.(\/|\\|$))+/, '');
-    const fullPath = path.join(PROJECTS_BASE_PATH, project.projectId, safePath);
+    // Validate path
+    const pathResult = validateFilePath(project.projectId, filepath);
+    if (!pathResult.valid) {
+      return res.status(403).json({ error: pathResult.error });
+    }
 
-    // Verify path is within project directory
-    if (!fullPath.startsWith(path.join(PROJECTS_BASE_PATH, project.projectId))) {
-      return res.status(403).json({ error: 'Invalid file path' });
+    // Check content size
+    const contentSize = Buffer.byteLength(content, 'utf-8');
+    if (contentSize > MAX_FILE_SIZE_BYTES) {
+      return res.status(413).json({ 
+        error: 'Content too large',
+        maxSize: MAX_FILE_SIZE_BYTES,
+        actualSize: contentSize
+      });
+    }
+
+    // Verify user has file lock (prevents race conditions)
+    const hasLock = await userHasFileLock(project.projectId, pathResult.safePath, userId);
+    if (!hasLock) {
+      // Allow write if file doesn't exist yet (new file)
+      try {
+        await fs.access(pathResult.fullPath);
+        // File exists but user doesn't have lock
+        return res.status(423).json({ 
+          error: 'File is not locked by you. Open the file first to acquire lock.' 
+        });
+      } catch {
+        // File doesn't exist, allow creation without lock
+      }
     }
 
     // Ensure directory exists
-    await fs.mkdir(path.dirname(fullPath), { recursive: true });
+    await fs.mkdir(path.dirname(pathResult.fullPath), { recursive: true });
 
     // Write file
-    await fs.writeFile(fullPath, content, 'utf-8');
+    await fs.writeFile(pathResult.fullPath, content, 'utf-8');
+
+    // Update lock timestamp if lock exists
+    if (hasLock) {
+      await Models.fileLocks().updateOne(
+        { projectId: project.projectId, filename: pathResult.safePath, lockedBy: String(userId) },
+        { $set: { lastActivity: new Date() } }
+      );
+    }
 
     res.json({
       message: 'File written successfully',
-      filepath: safePath
+      filepath: pathResult.safePath,
+      size: contentSize
     });
   } catch (error) {
-    console.error('Write file error:', error);
-    res.status(500).json({ error: 'Failed to write file' });
+    handleFileError(error, res, 'write file');
   }
 });
 
@@ -114,8 +257,8 @@ router.post('/:projectId/write', verifyProjectAccess, [
  * Create a new file or directory
  */
 router.post('/:projectId/create', verifyProjectAccess, [
-  body('filepath').notEmpty(),
-  body('type').isIn(['file', 'directory'])
+  body('filepath').notEmpty().withMessage('Filepath is required'),
+  body('type').isIn(['file', 'directory']).withMessage('Type must be file or directory')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -124,31 +267,48 @@ router.post('/:projectId/create', verifyProjectAccess, [
     }
 
     const { project } = req;
-    const { filepath, type } = req.body;
+    const { filepath, type, content = '' } = req.body;
 
-    // Security: prevent path traversal
-    const safePath = path.normalize(filepath).replace(/^(\.\.(\/|\\|$))+/, '');
-    const fullPath = path.join(PROJECTS_BASE_PATH, project.projectId, safePath);
+    // Validate path
+    const pathResult = validateFilePath(project.projectId, filepath);
+    if (!pathResult.valid) {
+      return res.status(403).json({ error: pathResult.error });
+    }
 
-    // Verify path is within project directory
-    if (!fullPath.startsWith(path.join(PROJECTS_BASE_PATH, project.projectId))) {
-      return res.status(403).json({ error: 'Invalid file path' });
+    // Check if already exists
+    try {
+      await fs.access(pathResult.fullPath);
+      return res.status(409).json({ error: `${type} already exists` });
+    } catch {
+      // Path doesn't exist, we can create it
     }
 
     if (type === 'directory') {
-      await fs.mkdir(fullPath, { recursive: true });
+      await fs.mkdir(pathResult.fullPath, { recursive: true });
     } else {
-      await fs.mkdir(path.dirname(fullPath), { recursive: true });
-      await fs.writeFile(fullPath, '', 'utf-8');
+      // Ensure parent directory exists
+      await fs.mkdir(path.dirname(pathResult.fullPath), { recursive: true });
+      
+      // Check content size for files
+      if (content) {
+        const contentSize = Buffer.byteLength(content, 'utf-8');
+        if (contentSize > MAX_FILE_SIZE_BYTES) {
+          return res.status(413).json({ 
+            error: 'Initial content too large',
+            maxSize: MAX_FILE_SIZE_BYTES
+          });
+        }
+      }
+      
+      await fs.writeFile(pathResult.fullPath, content, 'utf-8');
     }
 
-    res.json({
+    res.status(201).json({
       message: `${type} created successfully`,
-      filepath: safePath
+      filepath: pathResult.safePath
     });
   } catch (error) {
-    console.error('Create file/directory error:', error);
-    res.status(500).json({ error: 'Failed to create file/directory' });
+    handleFileError(error, res, 'create file/directory');
   }
 });
 
@@ -156,86 +316,137 @@ router.post('/:projectId/create', verifyProjectAccess, [
  * DELETE /api/files/:projectId/delete
  * Delete a file or directory
  */
-router.delete('/:projectId/delete', verifyProjectAccess, async (req, res) => {
+router.delete('/:projectId/delete', verifyProjectAccess, [
+  query('filepath').notEmpty().withMessage('Filepath is required')
+], async (req, res) => {
   try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
     const { project } = req;
     const { filepath } = req.query;
 
-    if (!filepath) {
-      return res.status(400).json({ error: 'Filepath is required' });
+    // Validate path
+    const pathResult = validateFilePath(project.projectId, filepath);
+    if (!pathResult.valid) {
+      return res.status(403).json({ error: pathResult.error });
     }
 
-    // Security: prevent path traversal
-    const safePath = path.normalize(filepath).replace(/^(\.\.(\/|\\|$))+/, '');
-    const fullPath = path.join(PROJECTS_BASE_PATH, project.projectId, safePath);
-
-    // Verify path is within project directory
-    if (!fullPath.startsWith(path.join(PROJECTS_BASE_PATH, project.projectId))) {
-      return res.status(403).json({ error: 'Invalid file path' });
+    // Prevent deleting project root
+    if (pathResult.fullPath === pathResult.projectDir) {
+      return res.status(403).json({ error: 'Cannot delete project root directory' });
     }
 
     // Check if it's a directory
-    const stats = await fs.stat(fullPath);
+    const stats = await fs.stat(pathResult.fullPath);
     
     if (stats.isDirectory()) {
-      await fs.rm(fullPath, { recursive: true, force: true });
+      // Clean up all file locks in this directory
+      await Models.fileLocks().deleteMany({ 
+        projectId: project.projectId, 
+        filename: { $regex: `^${pathResult.safePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` }
+      });
+      await fs.rm(pathResult.fullPath, { recursive: true, force: true });
     } else {
-      await fs.unlink(fullPath);
+      // Release any file locks for this file
+      await Models.fileLocks().deleteMany({ 
+        projectId: project.projectId, 
+        filename: pathResult.safePath 
+      });
+      await fs.unlink(pathResult.fullPath);
     }
 
     res.json({
-      message: 'File/directory deleted successfully',
-      filepath: safePath
+      message: 'Deleted successfully',
+      filepath: pathResult.safePath
     });
   } catch (error) {
-    if (error.code === 'ENOENT') {
-      return res.status(404).json({ error: 'File not found' });
-    }
-    console.error('Delete file error:', error);
-    res.status(500).json({ error: 'Failed to delete file' });
+    handleFileError(error, res, 'delete file');
   }
 });
 
 /**
- * Helper function to build file tree
+ * Build file tree with depth limit and parallel processing
+ * @param {string} dirPath - Directory path
+ * @param {string} relativePath - Relative path for display
+ * @param {number} currentDepth - Current recursion depth
+ * @returns {Promise<Array>} File tree
  */
-async function buildFileTree(dirPath, relativePath) {
-  const items = await fs.readdir(dirPath, { withFileTypes: true });
-  const tree = [];
+async function buildFileTree(dirPath, relativePath = '', currentDepth = 0) {
+  // Prevent stack overflow
+  if (currentDepth >= MAX_TREE_DEPTH) {
+    return [{ name: '...', type: 'truncated', path: relativePath }];
+  }
 
-  // Ignore common directories
-  const ignoreDirs = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', 'venv'];
-
-  for (const item of items) {
-    if (item.name.startsWith('.') && item.name !== '.env.example') {
-      continue;
+  let items;
+  try {
+    items = await fs.readdir(dirPath, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return [];
     }
+    throw error;
+  }
 
-    if (item.isDirectory() && ignoreDirs.includes(item.name)) {
-      continue;
+  // Filter items
+  const filteredItems = items.filter(item => {
+    // Skip hidden files except allowed ones
+    if (item.name.startsWith('.') && !item.name.match(/^\.(env\.example|gitignore|prettierrc|eslintrc)/)) {
+      return false;
     }
+    // Skip ignored directories
+    if (item.isDirectory() && IGNORED_DIRS.includes(item.name)) {
+      return false;
+    }
+    // Skip ignored files
+    if (!item.isDirectory() && IGNORED_FILES.includes(item.name)) {
+      return false;
+    }
+    // Skip symbolic links (security)
+    if (item.isSymbolicLink()) {
+      return false;
+    }
+    return true;
+  });
 
+  // Process items in parallel for better performance
+  const treePromises = filteredItems.map(async (item) => {
     const itemPath = path.join(dirPath, item.name);
     const itemRelativePath = path.join(relativePath, item.name);
 
-    if (item.isDirectory()) {
-      tree.push({
-        name: item.name,
-        type: 'directory',
-        path: itemRelativePath,
-        children: await buildFileTree(itemPath, itemRelativePath)
-      });
-    } else {
-      const stats = await fs.stat(itemPath);
-      tree.push({
-        name: item.name,
-        type: 'file',
-        path: itemRelativePath,
-        size: stats.size
-      });
+    try {
+      if (item.isDirectory()) {
+        const children = await buildFileTree(itemPath, itemRelativePath, currentDepth + 1);
+        return {
+          name: item.name,
+          type: 'directory',
+          path: itemRelativePath,
+          children
+        };
+      } else {
+        const stats = await fs.stat(itemPath);
+        return {
+          name: item.name,
+          type: 'file',
+          path: itemRelativePath,
+          size: stats.size
+        };
+      }
+    } catch (error) {
+      // Handle race condition where file is deleted during traversal
+      if (error.code === 'ENOENT') {
+        return null;
+      }
+      log.error(`Error processing ${itemPath}: ${error.message}`);
+      return null;
     }
-  }
+  });
 
+  const tree = (await Promise.all(treePromises)).filter(item => item !== null);
+
+  // Sort: directories first, then alphabetically
   return tree.sort((a, b) => {
     if (a.type === b.type) return a.name.localeCompare(b.name);
     return a.type === 'directory' ? -1 : 1;

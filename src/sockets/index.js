@@ -2,9 +2,12 @@ const jwt = require('jsonwebtoken');
 const { Models } = require('../models');
 const DockerUtils = require('../utils/docker');
 const containerService = require('../services/containerService');
+const fileService = require('../services/fileService');
+const { socketLogger: log } = require('../utils/logger');
 
 const activeSessions = new Map(); // socketId -> { userId, teamId, projectId }
 const projectStreamProcesses = new Map(); // projectId -> child_process
+const fileWatchers = new Map(); // projectId -> FSWatcher
 
 /**
  * Initialize Socket.io handlers
@@ -35,7 +38,7 @@ function initializeSocketHandlers(io) {
   });
 
   io.on('connection', (socket) => {
-    console.log(`User connected: ${socket.username} (${socket.userId})`);
+    log.info(`User connected: ${socket.username} (${socket.userId})`);
 
     /**
      * Join a team/project room
@@ -52,7 +55,7 @@ function initializeSocketHandlers(io) {
           return socket.emit('error', { message: 'Invalid team or project' });
         }
 
-        const isMember = team.members.some(m => m.userId === socket.userId);
+        const isMember = team.members.some(m => String(m.userId) === String(socket.userId));
         if (!isMember) {
           return socket.emit('error', { message: 'Not a team member' });
         }
@@ -94,7 +97,7 @@ function initializeSocketHandlers(io) {
               internalPort: containerDetails.internalPort
             });
           } catch (containerError) {
-            console.warn('Could not start container:', containerError.message);
+            log.warn(`Could not start container: ${containerError.message}`);
             socket.emit('container-error', {
               projectId,
               error: containerError.message
@@ -127,9 +130,9 @@ function initializeSocketHandlers(io) {
           teamId
         });
 
-        console.log(`${socket.username} joined project ${projectId}`);
+        log.info(`${socket.username} joined project ${projectId}`);
       } catch (error) {
-        console.error('Join project error:', error);
+        log.error(`Join project error: ${error.message}`);
         socket.emit('error', { message: 'Failed to join project' });
       }
     });
@@ -187,9 +190,9 @@ function initializeSocketHandlers(io) {
           username: socket.username
         });
 
-        console.log(`${socket.username} opened file: ${filename}`);
+        log.debug(`${socket.username} opened file: ${filename}`);
       } catch (error) {
-        console.error('Open file error:', error);
+        log.error(`Open file error: ${error.message}`);
         socket.emit('error', { message: 'Failed to open file' });
       }
     });
@@ -226,9 +229,9 @@ function initializeSocketHandlers(io) {
           userId: socket.userId
         });
 
-        console.log(`${socket.username} closed file: ${filename}`);
+        log.debug(`${socket.username} closed file: ${filename}`);
       } catch (error) {
-        console.error('Close file error:', error);
+        log.error(`Close file error: ${error.message}`);
         socket.emit('error', { message: 'Failed to close file' });
       }
     });
@@ -271,8 +274,302 @@ function initializeSocketHandlers(io) {
           { $set: { lastActivity: new Date() } }
         );
       } catch (error) {
-        console.error('File edit error:', error);
+        log.error(`File edit error: ${error.message}`);
         socket.emit('error', { message: 'Failed to broadcast edit' });
+      }
+    });
+
+    // ============================================
+    // FILE CRUD SOCKET EVENTS
+    // ============================================
+
+    /**
+     * Create a new file or directory
+     */
+    socket.on('create-file', async (data) => {
+      try {
+        const { path, type = 'file', content = '' } = data;
+        const { teamId, projectId } = socket;
+
+        if (!teamId || !projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        const result = await fileService.createFileOrDirectory(projectId, path, type, content);
+
+        // Broadcast to all team members
+        io.to(socket.currentRoom).emit('file-created', {
+          path: result.path,
+          type: result.type,
+          size: result.size,
+          createdBy: socket.userId,
+          username: socket.username,
+          timestamp: new Date()
+        });
+
+        socket.emit('create-file-success', result);
+        log.debug(`${socket.username} created ${type}: ${path}`);
+      } catch (error) {
+        log.error(`Create file error: ${error.message}`);
+        socket.emit('file-error', { 
+          operation: 'create',
+          path: data.path,
+          message: error.message 
+        });
+      }
+    });
+
+    /**
+     * Read file content
+     */
+    socket.on('read-file', async (data) => {
+      try {
+        const { path } = data;
+        const { teamId, projectId } = socket;
+
+        if (!teamId || !projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        const result = await fileService.readFile(projectId, path);
+
+        socket.emit('file-content', {
+          path,
+          content: result.content,
+          encoding: result.encoding,
+          size: result.size,
+          mimeType: result.mimeType
+        });
+      } catch (error) {
+        log.error(`Read file error: ${error.message}`);
+        socket.emit('file-error', { 
+          operation: 'read',
+          path: data.path,
+          message: error.message 
+        });
+      }
+    });
+
+    /**
+     * Write/save file content
+     */
+    socket.on('save-file', async (data) => {
+      try {
+        const { path, content } = data;
+        const { teamId, projectId } = socket;
+
+        if (!teamId || !projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        const result = await fileService.writeFile(projectId, path, content, socket.userId);
+
+        // Notify all team members about the save
+        io.to(socket.currentRoom).emit('file-saved', {
+          path,
+          size: result.size,
+          savedBy: socket.userId,
+          username: socket.username,
+          timestamp: new Date()
+        });
+
+        socket.emit('save-file-success', result);
+        log.debug(`${socket.username} saved file: ${path}`);
+      } catch (error) {
+        log.error(`Save file error: ${error.message}`);
+        socket.emit('file-error', { 
+          operation: 'save',
+          path: data.path,
+          message: error.message 
+        });
+      }
+    });
+
+    /**
+     * Delete file or directory
+     */
+    socket.on('delete-file', async (data) => {
+      try {
+        const { path } = data;
+        const { teamId, projectId } = socket;
+
+        if (!teamId || !projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        // Check if file is locked by someone else
+        const lock = await Models.fileLocks().findOne({
+          teamId,
+          projectId,
+          filename: path,
+          lockedBy: { $ne: socket.userId }
+        });
+
+        if (lock) {
+          return socket.emit('file-error', {
+            operation: 'delete',
+            path,
+            message: 'File is locked by another user'
+          });
+        }
+
+        const result = await fileService.deleteFileOrDirectory(projectId, path);
+
+        // Remove any locks on the file
+        await Models.fileLocks().deleteMany({
+          teamId,
+          projectId,
+          filename: path
+        });
+
+        // Broadcast to all team members
+        io.to(socket.currentRoom).emit('file-deleted', {
+          path,
+          type: result.type,
+          deletedBy: socket.userId,
+          username: socket.username,
+          timestamp: new Date()
+        });
+
+        socket.emit('delete-file-success', result);
+        log.debug(`${socket.username} deleted: ${path}`);
+      } catch (error) {
+        log.error(`Delete file error: ${error.message}`);
+        socket.emit('file-error', { 
+          operation: 'delete',
+          path: data.path,
+          message: error.message 
+        });
+      }
+    });
+
+    /**
+     * Rename/move file or directory
+     */
+    socket.on('rename-file', async (data) => {
+      try {
+        const { oldPath, newPath } = data;
+        const { teamId, projectId } = socket;
+
+        if (!teamId || !projectId) {
+          return socket.emit('error', { message: 'Not in a project' });
+        }
+
+        // Check if file is locked by someone else
+        const lock = await Models.fileLocks().findOne({
+          teamId,
+          projectId,
+          filename: oldPath,
+          lockedBy: { $ne: socket.userId }
+        });
+
+        if (lock) {
+          return socket.emit('file-error', {
+            operation: 'rename',
+            path: oldPath,
+            message: 'File is locked by another user'
+          });
+        }
+
+        const result = await fileService.renameFileOrDirectory(projectId, oldPath, newPath);
+
+        // Update any existing locks
+        await Models.fileLocks().updateMany(
+          { teamId, projectId, filename: oldPath },
+          { $set: { filename: newPath } }
+        );
+
+        // Broadcast to all team members
+        io.to(socket.currentRoom).emit('file-renamed', {
+          oldPath,
+          newPath,
+          renamedBy: socket.userId,
+          username: socket.username,
+          timestamp: new Date()
+        });
+
+        socket.emit('rename-file-success', result);
+        log.debug(`${socket.username} renamed: ${oldPath} -> ${newPath}`);
+      } catch (error) {
+        log.error(`Rename file error: ${error.message}`);
+        socket.emit('file-error', { 
+          operation: 'rename',
+          path: data.oldPath,
+          message: error.message 
+        });
+      }
+    });
+
+    /**
+     * Get file tree for project
+     */
+    socket.on('get-file-tree', async (data) => {
+      try {
+        const projectId = data?.projectId || socket.projectId;
+
+        if (!projectId) {
+          return socket.emit('error', { message: 'Project ID required' });
+        }
+
+        const tree = await fileService.getFileTree(projectId);
+
+        socket.emit('file-tree', {
+          projectId,
+          tree,
+          timestamp: new Date()
+        });
+      } catch (error) {
+        log.error(`Get file tree error: ${error.message}`);
+        socket.emit('file-error', { 
+          operation: 'tree',
+          message: error.message 
+        });
+      }
+    });
+
+    /**
+     * Sync cursor position (for collaborative editing)
+     */
+    socket.on('cursor-position', async (data) => {
+      try {
+        const { filename, line, column, selection } = data;
+        const { teamId, projectId } = socket;
+
+        if (!teamId || !projectId) return;
+
+        // Broadcast cursor position to others in the room
+        socket.to(socket.currentRoom).emit('user-cursor', {
+          userId: socket.userId,
+          username: socket.username,
+          filename,
+          line,
+          column,
+          selection,
+          timestamp: Date.now()
+        });
+      } catch (error) {
+        log.error(`Cursor position error: ${error.message}`);
+      }
+    });
+
+    /**
+     * Typing indicator for collaborative editing
+     */
+    socket.on('typing', async (data) => {
+      try {
+        const { filename, isTyping } = data;
+
+        if (!socket.currentRoom) return;
+
+        socket.to(socket.currentRoom).emit('user-typing', {
+          userId: socket.userId,
+          username: socket.username,
+          filename,
+          isTyping,
+          timestamp: Date.now()
+        });
+      } catch (error) {
+        log.error(`Typing indicator error: ${error.message}`);
       }
     });
 
@@ -307,7 +604,7 @@ function initializeSocketHandlers(io) {
 
         socket.emit('terminal-started', { message: 'Terminal stream started' });
       } catch (error) {
-        console.error('Start terminal error:', error);
+        log.error(`Start terminal error: ${error.message}`);
         socket.emit('error', { message: 'Failed to start terminal' });
       }
     });
@@ -347,7 +644,7 @@ function initializeSocketHandlers(io) {
           });
         }
       } catch (error) {
-        console.error('Execute command error:', error);
+        log.error(`Execute command error: ${error.message}`);
         socket.emit('error', { message: 'Failed to execute command' });
       }
     });
@@ -400,7 +697,7 @@ function initializeSocketHandlers(io) {
           message: 'Container started successfully'
         });
       } catch (error) {
-        console.error('Start container error:', error);
+        log.error(`Start container error: ${error.message}`);
         socket.emit('container-error', {
           projectId: data?.projectId || socket.projectId,
           error: error.message
@@ -449,7 +746,7 @@ function initializeSocketHandlers(io) {
           message: `Container ${status} successfully`
         });
       } catch (error) {
-        console.error('Stop container error:', error);
+        log.error(`Stop container error: ${error.message}`);
         socket.emit('container-error', {
           projectId: data?.projectId || socket.projectId,
           error: error.message
@@ -486,7 +783,7 @@ function initializeSocketHandlers(io) {
           });
         }
       } catch (error) {
-        console.error('Get container status error:', error);
+        log.error(`Get container status error: ${error.message}`);
         socket.emit('container-error', {
           projectId: data?.projectId || socket.projectId,
           error: error.message
@@ -516,7 +813,7 @@ function initializeSocketHandlers(io) {
           stderr: result.stderr
         });
       } catch (error) {
-        console.error('Container exec error:', error);
+        log.error(`Container exec error: ${error.message}`);
         socket.emit('container-error', {
           projectId: data?.projectId || socket.projectId,
           error: error.message
@@ -529,7 +826,7 @@ function initializeSocketHandlers(io) {
      */
     socket.on('disconnect', async () => {
       try {
-        console.log(`User disconnected: ${socket.username}`);
+        log.info(`User disconnected: ${socket.username}`);
 
         const session = activeSessions.get(socket.id);
         
@@ -574,9 +871,9 @@ function initializeSocketHandlers(io) {
                 if (stillEmpty === 0) {
                   try {
                     await containerService.stopContainer(projectId, true); // pause=true
-                    console.log(`Project ${projectId} container paused due to inactivity`);
+                    log.info(`Project ${projectId} container paused due to inactivity`);
                   } catch (err) {
-                    console.error(`Failed to pause container for ${projectId}:`, err.message);
+                    log.error(`Failed to pause container for ${projectId}: ${err.message}`);
                   }
                 }
               }, parseInt(process.env.SESSION_IDLE_TIMEOUT_MS) || 30000);
@@ -590,12 +887,12 @@ function initializeSocketHandlers(io) {
           }
         }
       } catch (error) {
-        console.error('Disconnect handler error:', error);
+        log.error(`Disconnect handler error: ${error.message}`);
       }
     });
   });
 
-  console.log('Socket.io handlers initialized');
+  log.info('Socket.io handlers initialized');
 }
 
 module.exports = { initializeSocketHandlers };

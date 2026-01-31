@@ -4,6 +4,7 @@ const { v4: uuidv4 } = require('uuid');
 const { body, validationResult } = require('express-validator');
 const { Models } = require('../models');
 const { generateToken, authMiddleware } = require('../middleware/auth');
+const { authLogger: log } = require('../utils/logger');
 
 const router = express.Router();
 
@@ -65,7 +66,7 @@ router.post('/register', [
       }
     });
   } catch (error) {
-    console.error('Registration error:', error);
+    log.error(`Registration error: ${error.message}`);
     res.status(500).json({ error: 'Registration failed' });
   }
 });
@@ -119,7 +120,7 @@ router.post('/login', [
       }
     });
   } catch (error) {
-    console.error('Login error:', error);
+    log.error(`Login error: ${error.message}`);
     res.status(500).json({ error: 'Login failed' });
   }
 });
@@ -141,7 +142,7 @@ router.get('/me', authMiddleware, async (req, res) => {
 
     res.json({ user });
   } catch (error) {
-    console.error('Get user error:', error);
+    log.error(`Get user error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get user info' });
   }
 });

@@ -10,7 +10,9 @@ const containerService = require('../services/containerService');
 const containerConfig = require('../config/containerConfig');
 const DockerUtils = require('../utils/docker');
 const { Models } = require('../models');
+const { createLogger } = require('../utils/logger');
 
+const log = createLogger('ContainerAPI');
 const router = express.Router();
 
 // All routes require authentication
@@ -57,7 +59,7 @@ router.get('/pool', async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('Get pool status error:', error);
+    log.error(`Get pool status error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get pool status' });
   }
 });
@@ -86,7 +88,7 @@ router.post('/pool/refill', async (req, res) => {
     const stats = await containerPool.getPoolStats();
     res.json({ message: 'Pool refilled', stats });
   } catch (error) {
-    console.error('Refill pool error:', error);
+    log.error(`Refill pool error: ${error.message}`);
     res.status(500).json({ error: 'Failed to refill pool' });
   }
 });
@@ -102,7 +104,7 @@ router.post('/pool/initialize', async (req, res) => {
     
     res.json({ message: 'Pool initialized', stats });
   } catch (error) {
-    console.error('Initialize pool error:', error);
+    log.error(`Initialize pool error: ${error.message}`);
     res.status(500).json({ error: 'Failed to initialize pool' });
   }
 });
@@ -126,7 +128,7 @@ router.delete('/pool/cleanup', async (req, res) => {
     
     res.json({ message: 'Pool cleaned up' });
   } catch (error) {
-    console.error('Cleanup pool error:', error);
+    log.error(`Cleanup pool error: ${error.message}`);
     res.status(500).json({ error: 'Failed to cleanup pool' });
   }
 });
@@ -154,7 +156,7 @@ router.get('/:containerId/stats', async (req, res) => {
       ports
     });
   } catch (error) {
-    console.error('Get container stats error:', error);
+    log.error(`Get container stats error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get container stats' });
   }
 });
@@ -171,7 +173,7 @@ router.post('/:containerId/recycle', async (req, res) => {
     
     res.json({ message: 'Container recycled', containerId });
   } catch (error) {
-    console.error('Recycle container error:', error);
+    log.error(`Recycle container error: ${error.message}`);
     res.status(500).json({ error: 'Failed to recycle container' });
   }
 });
@@ -195,7 +197,7 @@ router.delete('/:containerId', async (req, res) => {
     
     res.json({ message: 'Container removed', containerId });
   } catch (error) {
-    console.error('Remove container error:', error);
+    log.error(`Remove container error: ${error.message}`);
     res.status(500).json({ error: 'Failed to remove container' });
   }
 });
@@ -233,7 +235,7 @@ router.get('/mappings', async (req, res) => {
       mappings: enrichedMappings
     });
   } catch (error) {
-    console.error('Get mappings error:', error);
+    log.error(`Get mappings error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get mappings' });
   }
 });
@@ -263,7 +265,7 @@ router.get('/mappings/:projectId', async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('Get mapping error:', error);
+    log.error(`Get mapping error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get mapping' });
   }
 });
@@ -296,7 +298,7 @@ router.get('/health', async (req, res) => {
     
     res.status(statusCode).json(health);
   } catch (error) {
-    console.error('Health check error:', error);
+    log.error(`Health check error: ${error.message}`);
     res.status(500).json({ 
       docker: 'unknown',
       pool: 'unknown',
@@ -321,7 +323,7 @@ router.get('/config', async (req, res) => {
       portAllocation: containerConfig.portAllocation
     });
   } catch (error) {
-    console.error('Get config error:', error);
+    log.error(`Get config error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get config' });
   }
 });

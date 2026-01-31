@@ -9,6 +9,7 @@ const DockerUtils = require('../utils/docker');
 const containerPool = require('../utils/containerPool');
 const containerConfig = require('../config/containerConfig');
 const { Models } = require('../models');
+const { containerLogger: log } = require('../utils/logger');
 
 class ContainerService {
   /**
@@ -23,7 +24,7 @@ class ContainerService {
     const existingMapping = await Models.containerMappings().findOne({ projectId });
     
     if (existingMapping) {
-      console.log(`Project ${projectId} already has container ${existingMapping.containerId}`);
+      log.debug(`Project ${projectId} already has container ${existingMapping.containerId}`);
       
       // Ensure container is running
       const status = await DockerUtils.getContainerStatus(existingMapping.containerId);
@@ -100,7 +101,7 @@ class ContainerService {
       }
     );
 
-    console.log(`Container ${poolContainer.containerId} assigned to project ${projectId}`);
+    log.info(`Container ${poolContainer.containerId} assigned to project ${projectId}`);
     
     return {
       containerId: poolContainer.containerId,
@@ -122,7 +123,7 @@ class ContainerService {
     const mapping = await Models.containerMappings().findOne({ projectId });
     
     if (!mapping) {
-      console.log(`No container mapping found for project ${projectId}`);
+      log.debug(`No container mapping found for project ${projectId}`);
       return;
     }
 
@@ -161,14 +162,14 @@ class ContainerService {
       if (keepContainer) {
         // Return container to pool
         await containerPool.returnToPool(mapping, true);
-        console.log(`Container ${mapping.containerId} released and returned to pool`);
+        log.info(`Container ${mapping.containerId} released and returned to pool`);
       } else {
         // Remove container entirely
         await DockerUtils.removeContainer(mapping.containerId, true);
-        console.log(`Container ${mapping.containerId} released and removed`);
+        log.info(`Container ${mapping.containerId} released and removed`);
       }
     } catch (error) {
-      console.error(`Error releasing container for project ${projectId}:`, error.message);
+      log.error(`Error releasing container for project ${projectId}: ${error.message}`);
       // Force remove on error
       await DockerUtils.removeContainer(mapping.containerId, true).catch(() => {});
       await Models.containerMappings().deleteOne({ projectId });
@@ -284,7 +285,7 @@ class ContainerService {
       await this.updateProjectContainerStatus(projectId, 'stopped');
     }
 
-    console.log(`Container for project ${projectId} ${pause ? 'paused' : 'stopped'}`);
+    log.info(`Container for project ${projectId} ${pause ? 'paused' : 'stopped'}`);
   }
 
   /**
@@ -428,7 +429,7 @@ class ContainerService {
     const projectPath = this.getProjectPath(projectId, project.teamId);
 
     await DockerUtils.syncContainerToHost(mapping.containerId, projectPath);
-    console.log(`Files synced for project ${projectId}`);
+    log.debug(`Files synced for project ${projectId}`);
   }
 
   /**
@@ -447,7 +448,7 @@ class ContainerService {
     const projectPath = this.getProjectPath(projectId, project.teamId);
 
     await DockerUtils.assignContainerToProject(mapping.containerId, projectPath);
-    console.log(`Files pushed to container for project ${projectId}`);
+    log.debug(`Files pushed to container for project ${projectId}`);
   }
 }
 

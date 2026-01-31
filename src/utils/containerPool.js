@@ -7,6 +7,7 @@ const { v4: uuidv4 } = require('uuid');
 const DockerUtils = require('./docker');
 const containerConfig = require('../config/containerConfig');
 const { Models } = require('../models');
+const { poolLogger: log } = require('./logger');
 
 class ContainerPool {
   constructor() {
@@ -23,12 +24,12 @@ class ContainerPool {
    */
   async initialize() {
     if (this.isInitialized || this.isInitializing) {
-      console.log('Container pool already initialized or initializing');
+      log.warn('Container pool already initialized or initializing');
       return;
     }
 
     this.isInitializing = true;
-    console.log('Initializing container pool...');
+    log.info('Initializing container pool...');
 
     try {
       // Check Docker availability
@@ -46,7 +47,7 @@ class ContainerPool {
         try {
           await DockerUtils.ensureImageExists(imageName);
         } catch (error) {
-          console.warn(`Image ${imageName} not found. Please build it using docker/images/build.sh`);
+          log.warn(`Image ${imageName} not found. Please build it using docker/images/build.sh`);
         }
       }
 
@@ -61,10 +62,10 @@ class ContainerPool {
       // Start monitoring
       this.startMonitoring();
 
-      console.log('Container pool initialized successfully');
+      log.success('Container pool initialized successfully');
     } catch (error) {
       this.isInitializing = false;
-      console.error('Failed to initialize container pool:', error.message);
+      log.error('Failed to initialize container pool:', error);
       throw error;
     }
   }
@@ -78,7 +79,7 @@ class ContainerPool {
     const currentPool = await this.getPoolStatus(type);
     const currentSize = currentPool.filter(c => c.status === 'ready').length;
 
-    console.log(`Initializing ${type} pool: current=${currentSize}, target=${targetSize}`);
+    log.info(`Initializing ${type} pool: current=${currentSize}, target=${targetSize}`);
 
     const needed = targetSize - currentSize;
     
@@ -96,7 +97,7 @@ class ContainerPool {
         }
       }
       
-      console.log(`${type} pool: created ${successes} containers, ${failures} failures`);
+      log.info(`${type} pool: created ${successes} containers, ${failures} failures`);
     }
   }
 
@@ -139,14 +140,14 @@ class ContainerPool {
       // Warmup container
       await DockerUtils.warmupContainer(container.containerId, type);
 
-      console.log(`Pool container created: ${containerName} (${type}) on port ${hostPort}`);
+      log.debug(`Pool container created: ${containerName} (${type}) on port ${hostPort}`);
       return poolEntry;
     } catch (error) {
       // Release port on failure
       if (hostPort) {
         this.allocatedPorts.delete(hostPort);
       }
-      console.error(`Failed to create pool container for ${type}:`, error.message);
+      log.error(`Failed to create pool container for ${type}:`, error);
       throw error;
     }
   }
@@ -190,7 +191,7 @@ class ContainerPool {
     );
 
     if (!poolContainer) {
-      console.log(`No ${type} containers available in pool, creating on-demand...`);
+      log.debug(`No ${type} containers available in pool, creating on-demand...`);
       
       // Create one on-demand
       try {
@@ -199,7 +200,7 @@ class ContainerPool {
         await Models.containerPool().deleteOne({ containerId: newContainer.containerId });
         return newContainer;
       } catch (error) {
-        console.error(`Failed to create on-demand container:`, error.message);
+        log.error('Failed to create on-demand container:', error);
         return null;
       }
     }
@@ -208,7 +209,7 @@ class ContainerPool {
     const health = await DockerUtils.checkContainerHealth(poolContainer.containerId);
     
     if (!health.isHealthy || !health.isResponsive) {
-      console.log(`Pool container ${poolContainer.containerId} is unhealthy, removing...`);
+      log.warn(`Pool container ${poolContainer.containerId} is unhealthy, removing...`);
       await DockerUtils.removeContainer(poolContainer.containerId, true);
       // Try to get another one
       return this.getAvailableContainer(type);
@@ -216,7 +217,7 @@ class ContainerPool {
 
     // Trigger async refill
     this.refillPool(type).catch(err => {
-      console.error(`Failed to refill ${type} pool:`, err.message);
+      log.error(`Failed to refill ${type} pool:`, err);
     });
 
     return poolContainer;
@@ -253,9 +254,9 @@ class ContainerPool {
       };
 
       await Models.containerPool().insertOne(poolEntry);
-      console.log(`Container ${container.containerId} returned to pool`);
+      log.debug(`Container ${container.containerId} returned to pool`);
     } catch (error) {
-      console.error(`Failed to return container to pool:`, error.message);
+      log.error('Failed to return container to pool:', error);
       // Remove broken container
       await DockerUtils.removeContainer(container.containerId, true).catch(() => {});
     }
@@ -273,13 +274,13 @@ class ContainerPool {
     const needed = targetSize - readyCount;
     
     if (needed > 0) {
-      console.log(`Refilling ${type} pool: need ${needed} containers`);
+      log.debug(`Refilling ${type} pool: need ${needed} containers`);
       
       for (let i = 0; i < needed; i++) {
         try {
           await this.createPoolContainer(type);
         } catch (error) {
-          console.error(`Failed to refill pool container:`, error.message);
+          log.error('Failed to refill pool container:', error);
         }
       }
     }
@@ -338,7 +339,7 @@ class ContainerPool {
       await this.monitorPool();
     }, containerConfig.lifecycle.poolMonitorInterval);
 
-    console.log('Container pool monitoring started');
+    log.info('Container pool monitoring started');
   }
 
   /**
@@ -349,7 +350,7 @@ class ContainerPool {
       clearInterval(this.monitorInterval);
       this.monitorInterval = null;
     }
-    console.log('Container pool monitoring stopped');
+    log.info('Container pool monitoring stopped');
   }
 
   /**
@@ -369,7 +370,7 @@ class ContainerPool {
           
           if (newFailures >= 3) {
             // Remove unhealthy container
-            console.log(`Removing unhealthy pool container: ${container.containerId}`);
+            log.warn(`Removing unhealthy pool container: ${container.containerId}`);
             await Models.containerPool().deleteOne({ containerId: container.containerId });
             await DockerUtils.removeContainer(container.containerId, true).catch(() => {});
           } else {
@@ -405,7 +406,7 @@ class ContainerPool {
         await this.refillPool(type);
       }
     } catch (error) {
-      console.error('Pool monitoring error:', error.message);
+      log.error('Pool monitoring error:', error);
     }
   }
 
@@ -417,20 +418,20 @@ class ContainerPool {
     
     const poolContainers = await Models.containerPool().find({}).toArray();
     
-    console.log(`Cleaning up ${poolContainers.length} pool containers...`);
+    log.info(`Cleaning up ${poolContainers.length} pool containers...`);
     
     for (const container of poolContainers) {
       try {
         await DockerUtils.removeContainer(container.containerId, true);
       } catch (error) {
-        console.error(`Failed to cleanup container ${container.containerId}:`, error.message);
+        log.error(`Failed to cleanup container ${container.containerId}:`, error);
       }
     }
 
     await Models.containerPool().deleteMany({});
     
     this.isInitialized = false;
-    console.log('Container pool cleanup complete');
+    log.success('Container pool cleanup complete');
   }
 }
 

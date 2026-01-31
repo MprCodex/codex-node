@@ -1,0 +1,666 @@
+/**
+ * File Service
+ * Handles file operations: CRUD, watching, path validation
+ */
+
+const fs = require('fs').promises;
+const path = require('path');
+const { v4: uuidv4 } = require('uuid');
+const { Models } = require('../models');
+const { fileLogger: log } = require('../utils/logger');
+
+const PROJECTS_BASE_PATH = process.env.PROJECTS_BASE_PATH || '/projects';
+const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE_BYTES) || 10 * 1024 * 1024; // 10MB
+
+class FileService {
+  constructor() {
+    this.watchers = new Map(); // projectId -> watcher instance
+  }
+
+  /**
+   * Create a new file or directory
+   */
+  async createFileOrDirectory(projectId, userId, filepath, type, content = '') {
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) {
+      throw new Error('Project not found');
+    }
+
+    // Validate and sanitize path
+    const pathValidation = this.validateFilePath(filepath, project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId));
+    if (!pathValidation.valid) {
+      throw new Error(pathValidation.error);
+    }
+
+    const { fullPath, safePath, projectDir } = pathValidation;
+
+    // Check if already exists
+    const exists = await this.pathExists(fullPath);
+    if (exists) {
+      throw new Error(`${type === 'directory' ? 'Directory' : 'File'} already exists at: ${safePath}`);
+    }
+
+    try {
+      if (type === 'directory') {
+        await fs.mkdir(fullPath, { recursive: true });
+      } else {
+        // Ensure parent directory exists
+        await fs.mkdir(path.dirname(fullPath), { recursive: true });
+        
+        // Validate content size
+        if (content && Buffer.byteLength(content, 'utf-8') > MAX_FILE_SIZE) {
+          throw new Error(`Content exceeds maximum file size of ${MAX_FILE_SIZE} bytes`);
+        }
+        
+        await fs.writeFile(fullPath, content, 'utf-8');
+      }
+
+      const stats = await fs.stat(fullPath);
+      const extension = type === 'file' ? path.extname(safePath) : '';
+
+      // Create file record in MongoDB
+      const fileDoc = {
+        fileId: uuidv4(),
+        projectId,
+        path: safePath,
+        name: path.basename(safePath),
+        type,
+        extension,
+        size: stats.size,
+        content: type === 'file' && stats.size < MAX_FILE_SIZE ? content : null,
+        isLarge: stats.size > MAX_FILE_SIZE,
+        mimeType: this.getMimeType(extension),
+        lockedBy: null,
+        lockedAt: null,
+        version: 1,
+        lastModifiedBy: userId,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      };
+
+      await Models.projectFiles().insertOne(fileDoc);
+
+      // Update project filesystem stats
+      await this.updateFilesystemStats(projectId);
+
+      return fileDoc;
+
+    } catch (error) {
+      log.error(`Create error: ${error.message}`);
+      throw new Error(`Failed to create ${type}: ${error.message}`);
+    }
+  }
+
+  /**
+   * Read file content
+   */
+  async readFile(projectId, userId, filepath) {
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) {
+      throw new Error('Project not found');
+    }
+
+    const pathValidation = this.validateFilePath(filepath, project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId));
+    if (!pathValidation.valid) {
+      throw new Error(pathValidation.error);
+    }
+
+    const { fullPath, safePath } = pathValidation;
+
+    try {
+      const stats = await fs.stat(fullPath);
+      
+      if (stats.isDirectory()) {
+        throw new Error('Cannot read directory as file');
+      }
+
+      if (stats.size > MAX_FILE_SIZE) {
+        throw new Error(`File too large to read (${stats.size} bytes). Maximum: ${MAX_FILE_SIZE}`);
+      }
+
+      const content = await fs.readFile(fullPath, 'utf-8');
+
+      // Update cache in MongoDB
+      await Models.projectFiles().updateOne(
+        { projectId, path: safePath },
+        { 
+          $set: { 
+            content,
+            size: stats.size,
+            updatedAt: new Date()
+          } 
+        },
+        { upsert: true }
+      );
+
+      return {
+        projectId,
+        path: safePath,
+        name: path.basename(safePath),
+        content,
+        size: stats.size,
+        extension: path.extname(safePath),
+        mimeType: this.getMimeType(path.extname(safePath))
+      };
+
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        throw new Error('File not found');
+      }
+      throw new Error(`Failed to read file: ${error.message}`);
+    }
+  }
+
+  /**
+   * Write/Update file content
+   */
+  async writeFile(projectId, userId, filepath, content) {
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) {
+      throw new Error('Project not found');
+    }
+
+    const pathValidation = this.validateFilePath(filepath, project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId));
+    if (!pathValidation.valid) {
+      throw new Error(pathValidation.error);
+    }
+
+    const { fullPath, safePath } = pathValidation;
+
+    // Check content size
+    const contentSize = Buffer.byteLength(content, 'utf-8');
+    if (contentSize > MAX_FILE_SIZE) {
+      throw new Error(`Content exceeds maximum file size of ${MAX_FILE_SIZE} bytes`);
+    }
+
+    // Check file lock
+    const lock = await Models.fileLocks().findOne({
+      projectId,
+      filename: safePath
+    });
+
+    if (lock && String(lock.lockedBy) !== String(userId)) {
+      throw new Error('File is locked by another user');
+    }
+
+    try {
+      // Ensure parent directory exists
+      await fs.mkdir(path.dirname(fullPath), { recursive: true });
+      
+      // Write to disk
+      await fs.writeFile(fullPath, content, 'utf-8');
+      const stats = await fs.stat(fullPath);
+
+      // Update MongoDB
+      const result = await Models.projectFiles().findOneAndUpdate(
+        { projectId, path: safePath },
+        { 
+          $set: {
+            size: stats.size,
+            content: stats.size < MAX_FILE_SIZE ? content : null,
+            isLarge: stats.size > MAX_FILE_SIZE,
+            lastModifiedBy: userId,
+            updatedAt: new Date()
+          },
+          $inc: { version: 1 }
+        },
+        { upsert: true, returnDocument: 'after' }
+      );
+
+      // Update lock timestamp
+      if (lock) {
+        await Models.fileLocks().updateOne(
+          { projectId, filename: safePath, lockedBy: String(userId) },
+          { $set: { lastActivity: new Date() } }
+        );
+      }
+
+      // Update project stats
+      await this.updateFilesystemStats(projectId);
+
+      return {
+        success: true,
+        path: safePath,
+        size: stats.size,
+        version: result?.version || 1
+      };
+
+    } catch (error) {
+      log.error(`Write error: ${error.message}`);
+      throw new Error(`Failed to write file: ${error.message}`);
+    }
+  }
+
+  /**
+   * Delete file or directory
+   */
+  async deleteFileOrDirectory(projectId, userId, filepath) {
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) {
+      throw new Error('Project not found');
+    }
+
+    const pathValidation = this.validateFilePath(filepath, project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId));
+    if (!pathValidation.valid) {
+      throw new Error(pathValidation.error);
+    }
+
+    const { fullPath, safePath, projectDir } = pathValidation;
+
+    // Prevent deleting project root
+    if (fullPath === projectDir) {
+      throw new Error('Cannot delete project root directory');
+    }
+
+    try {
+      const stats = await fs.stat(fullPath);
+      
+      if (stats.isDirectory()) {
+        // Delete directory and all contents
+        await fs.rm(fullPath, { recursive: true, force: true });
+        
+        // Delete all files in this directory from DB
+        const escapedPath = safePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        await Models.projectFiles().deleteMany({
+          projectId,
+          path: { $regex: `^${escapedPath}` }
+        });
+
+        // Release locks on files in this directory
+        await Models.fileLocks().deleteMany({
+          projectId,
+          filename: { $regex: `^${escapedPath}` }
+        });
+      } else {
+        await fs.unlink(fullPath);
+        
+        await Models.projectFiles().deleteOne({
+          projectId,
+          path: safePath
+        });
+
+        // Release lock
+        await Models.fileLocks().deleteOne({
+          projectId,
+          filename: safePath
+        });
+      }
+
+      await this.updateFilesystemStats(projectId);
+
+      return { success: true, path: safePath };
+
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        throw new Error('File or directory not found');
+      }
+      throw new Error(`Failed to delete: ${error.message}`);
+    }
+  }
+
+  /**
+   * Rename/Move file or directory
+   */
+  async renameFileOrDirectory(projectId, userId, oldPath, newPath) {
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) {
+      throw new Error('Project not found');
+    }
+
+    const projectDir = project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId);
+
+    const oldValidation = this.validateFilePath(oldPath, projectDir);
+    const newValidation = this.validateFilePath(newPath, projectDir);
+
+    if (!oldValidation.valid) {
+      throw new Error(`Old path: ${oldValidation.error}`);
+    }
+    if (!newValidation.valid) {
+      throw new Error(`New path: ${newValidation.error}`);
+    }
+
+    // Check if destination exists
+    const destExists = await this.pathExists(newValidation.fullPath);
+    if (destExists) {
+      throw new Error('Destination already exists');
+    }
+
+    try {
+      // Ensure destination directory exists
+      await fs.mkdir(path.dirname(newValidation.fullPath), { recursive: true });
+
+      // Rename on disk
+      await fs.rename(oldValidation.fullPath, newValidation.fullPath);
+
+      // Check if it's a directory
+      const stats = await fs.stat(newValidation.fullPath);
+      
+      if (stats.isDirectory()) {
+        // Update all paths that start with old path
+        const files = await Models.projectFiles().find({
+          projectId,
+          path: { $regex: `^${oldValidation.safePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` }
+        }).toArray();
+
+        for (const file of files) {
+          const updatedPath = file.path.replace(oldValidation.safePath, newValidation.safePath);
+          await Models.projectFiles().updateOne(
+            { fileId: file.fileId },
+            { 
+              $set: { 
+                path: updatedPath,
+                name: file.path === oldValidation.safePath ? path.basename(newValidation.safePath) : file.name,
+                updatedAt: new Date()
+              }
+            }
+          );
+        }
+
+        // Update file locks
+        await Models.fileLocks().updateMany(
+          { projectId, filename: { $regex: `^${oldValidation.safePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` } },
+          { $set: { filename: newValidation.safePath } }
+        );
+      } else {
+        // Update single file
+        await Models.projectFiles().updateOne(
+          { projectId, path: oldValidation.safePath },
+          { 
+            $set: { 
+              path: newValidation.safePath,
+              name: path.basename(newValidation.safePath),
+              extension: path.extname(newValidation.safePath),
+              lastModifiedBy: userId,
+              updatedAt: new Date()
+            }
+          }
+        );
+
+        // Update file lock
+        await Models.fileLocks().updateOne(
+          { projectId, filename: oldValidation.safePath },
+          { $set: { filename: newValidation.safePath } }
+        );
+      }
+
+      return { 
+        success: true, 
+        oldPath: oldValidation.safePath, 
+        newPath: newValidation.safePath 
+      };
+
+    } catch (error) {
+      throw new Error(`Failed to rename: ${error.message}`);
+    }
+  }
+
+  /**
+   * Get file tree structure
+   */
+  async getFileTree(projectId, rootPath = '', maxDepth = 10) {
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) {
+      throw new Error('Project not found');
+    }
+
+    const projectDir = project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId);
+    const startPath = rootPath ? path.join(projectDir, this.sanitizePath(rootPath)) : projectDir;
+
+    // Validate path is within project
+    if (!startPath.startsWith(projectDir)) {
+      throw new Error('Invalid path');
+    }
+
+    try {
+      return await this.buildFileTree(startPath, '', maxDepth, 0);
+    } catch (error) {
+      throw new Error(`Failed to get file tree: ${error.message}`);
+    }
+  }
+
+  /**
+   * Build file tree recursively with parallel processing
+   */
+  async buildFileTree(dirPath, relativePath, maxDepth, currentDepth) {
+    if (currentDepth >= maxDepth) {
+      return [{ name: '...', type: 'truncated', path: relativePath }];
+    }
+
+    let items;
+    try {
+      items = await fs.readdir(dirPath, { withFileTypes: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    }
+
+    // Filter ignored items
+    const ignoreDirs = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', 'venv', '.venv'];
+    const ignoreFiles = ['.DS_Store', 'Thumbs.db'];
+    
+    const filteredItems = items.filter(item => {
+      if (item.name.startsWith('.') && !item.name.match(/^\.(env|gitignore|prettierrc|eslintrc)/)) {
+        return false;
+      }
+      if (item.isDirectory() && ignoreDirs.includes(item.name)) {
+        return false;
+      }
+      if (!item.isDirectory() && ignoreFiles.includes(item.name)) {
+        return false;
+      }
+      if (item.isSymbolicLink()) {
+        return false;
+      }
+      return true;
+    });
+
+    // Process in parallel
+    const promises = filteredItems.map(async (item) => {
+      const itemPath = path.join(dirPath, item.name);
+      const itemRelativePath = relativePath ? path.join(relativePath, item.name) : item.name;
+
+      try {
+        if (item.isDirectory()) {
+          return {
+            name: item.name,
+            type: 'directory',
+            path: itemRelativePath,
+            children: await this.buildFileTree(itemPath, itemRelativePath, maxDepth, currentDepth + 1)
+          };
+        } else {
+          const stats = await fs.stat(itemPath);
+          return {
+            name: item.name,
+            type: 'file',
+            path: itemRelativePath,
+            size: stats.size,
+            extension: path.extname(item.name)
+          };
+        }
+      } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        log.error(`Error processing ${itemPath}: ${error.message}`);
+        return null;
+      }
+    });
+
+    const tree = (await Promise.all(promises)).filter(item => item !== null);
+
+    // Sort: directories first, then alphabetically
+    return tree.sort((a, b) => {
+      if (a.type === b.type) return a.name.localeCompare(b.name);
+      return a.type === 'directory' ? -1 : 1;
+    });
+  }
+
+  /**
+   * Validate and resolve file path
+   */
+  validateFilePath(filepath, projectDir) {
+    if (!filepath || typeof filepath !== 'string') {
+      return { valid: false, error: 'Filepath is required' };
+    }
+
+    // Sanitize the path
+    const safePath = this.sanitizePath(filepath);
+    
+    // Resolve full path
+    const resolvedProjectDir = path.resolve(projectDir);
+    const fullPath = path.resolve(resolvedProjectDir, safePath);
+
+    // Security: ensure path is within project directory
+    if (!fullPath.startsWith(resolvedProjectDir + path.sep) && fullPath !== resolvedProjectDir) {
+      return { valid: false, error: 'Invalid file path: access denied' };
+    }
+
+    // Check for null bytes
+    if (/\0/.test(filepath)) {
+      return { valid: false, error: 'Invalid file path: forbidden characters' };
+    }
+
+    return {
+      valid: true,
+      fullPath,
+      safePath,
+      projectDir: resolvedProjectDir
+    };
+  }
+
+  /**
+   * Sanitize file path
+   */
+  sanitizePath(filepath) {
+    return path.normalize(filepath)
+      .replace(/^(\.\.([\\/]|$))+/, '')
+      .replace(/\\/g, '/');
+  }
+
+  /**
+   * Check if path exists
+   */
+  async pathExists(filepath) {
+    try {
+      await fs.access(filepath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Update filesystem stats for a project
+   */
+  async updateFilesystemStats(projectId) {
+    const project = await Models.projects().findOne({ projectId });
+    if (!project?.filesystem?.projectPath) return;
+
+    let totalSize = 0;
+    let fileCount = 0;
+
+    const calculateSize = async (dirPath) => {
+      try {
+        const entries = await fs.readdir(dirPath, { withFileTypes: true });
+        for (const entry of entries) {
+          const fullPath = path.join(dirPath, entry.name);
+          if (entry.isDirectory() && !['node_modules', '.git', '__pycache__'].includes(entry.name)) {
+            await calculateSize(fullPath);
+          } else if (!entry.isDirectory()) {
+            try {
+              const stats = await fs.stat(fullPath);
+              totalSize += stats.size;
+              fileCount++;
+            } catch {}
+          }
+        }
+      } catch {}
+    };
+
+    await calculateSize(project.filesystem.projectPath);
+
+    await Models.projects().updateOne(
+      { projectId },
+      { 
+        $set: { 
+          'filesystem.totalSize': totalSize,
+          'filesystem.fileCount': fileCount,
+          'filesystem.lastSyncedAt': new Date()
+        }
+      }
+    );
+  }
+
+  /**
+   * Get MIME type from extension
+   */
+  getMimeType(extension) {
+    const mimeTypes = {
+      '.js': 'text/javascript',
+      '.jsx': 'text/javascript', 
+      '.ts': 'text/typescript',
+      '.tsx': 'text/typescript',
+      '.json': 'application/json',
+      '.md': 'text/markdown',
+      '.txt': 'text/plain',
+      '.html': 'text/html',
+      '.css': 'text/css',
+      '.scss': 'text/x-scss',
+      '.less': 'text/x-less',
+      '.py': 'text/x-python',
+      '.rb': 'text/x-ruby',
+      '.go': 'text/x-go',
+      '.java': 'text/x-java',
+      '.c': 'text/x-c',
+      '.cpp': 'text/x-c++',
+      '.h': 'text/x-c',
+      '.hpp': 'text/x-c++',
+      '.yml': 'text/yaml',
+      '.yaml': 'text/yaml',
+      '.xml': 'application/xml',
+      '.svg': 'image/svg+xml',
+      '.sql': 'text/x-sql',
+      '.sh': 'text/x-shellscript',
+      '.bash': 'text/x-shellscript'
+    };
+    return mimeTypes[extension?.toLowerCase()] || 'application/octet-stream';
+  }
+
+  /**
+   * Sync file from disk to MongoDB
+   */
+  async syncFileToDb(projectId, filepath) {
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) return;
+
+    const projectDir = project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId);
+    const fullPath = path.join(projectDir, filepath);
+
+    try {
+      const stats = await fs.stat(fullPath);
+      const isLarge = stats.size > MAX_FILE_SIZE;
+      
+      let content = null;
+      if (!isLarge && !stats.isDirectory()) {
+        try {
+          content = await fs.readFile(fullPath, 'utf-8');
+        } catch {}
+      }
+
+      await Models.projectFiles().updateOne(
+        { projectId, path: filepath },
+        {
+          $set: {
+            size: stats.size,
+            content,
+            isLarge,
+            updatedAt: new Date()
+          }
+        },
+        { upsert: true }
+      );
+    } catch (error) {
+      log.error(`Failed to sync ${filepath}: ${error.message}`);
+    }
+  }
+}
+
+module.exports = new FileService();

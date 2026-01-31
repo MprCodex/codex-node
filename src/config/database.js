@@ -1,4 +1,5 @@
 const { MongoClient } = require('mongodb');
+const { dbLogger: log } = require('../utils/logger');
 
 let db = null;
 let client = null;
@@ -9,12 +10,12 @@ const connectDB = async (retries = 3) => {
 
   // Mask password in logs
   const maskedUri = uri.replace(/:([^@]+)@/, ':****@');
-  console.log(`[DB] Connecting to: ${maskedUri}`);
-  console.log(`[DB] Database name: ${dbName}`);
+  log.info(`Connecting to: ${maskedUri}`);
+  log.info(`Database name: ${dbName}`);
 
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      console.log(`[DB] Connection attempt ${attempt}/${retries}...`);
+      log.info(`Connection attempt ${attempt}/${retries}...`);
       
       client = new MongoClient(uri, {
         maxPoolSize: 10,
@@ -31,34 +32,34 @@ const connectDB = async (retries = 3) => {
 
       // Test the connection with a ping
       await db.command({ ping: 1 });
-      console.log(`[DB] ✓ Connected to MongoDB database: ${dbName}`);
+      log.success(`Connected to MongoDB database: ${dbName}`);
 
       // Create indexes
       await createIndexes();
 
       return db;
     } catch (error) {
-      console.error(`[DB] ✗ Attempt ${attempt} failed:`, error.message);
+      log.error(`Attempt ${attempt} failed: ${error.message}`);
       
       if (error.message.includes('ENOTFOUND') || error.message.includes('getaddrinfo')) {
-        console.error('[DB] DNS resolution failed. Check your internet connection.');
+        log.error('DNS resolution failed. Check your internet connection.');
       } else if (error.message.includes('authentication') || error.message.includes('auth')) {
-        console.error('[DB] Authentication failed. Check username/password in MONGODB_URI.');
+        log.error('Authentication failed. Check username/password in MONGODB_URI.');
       } else if (error.message.includes('timed out')) {
-        console.error('[DB] Connection timed out. Possible causes:');
-        console.error('     - Your IP is not whitelisted in MongoDB Atlas');
-        console.error('     - Firewall blocking outbound connections to port 27017');
-        console.error('     - VPN/proxy interfering with connection');
+        log.error('Connection timed out. Possible causes:');
+        log.error('  - Your IP is not whitelisted in MongoDB Atlas');
+        log.error('  - Firewall blocking outbound connections to port 27017');
+        log.error('  - VPN/proxy interfering with connection');
       }
 
       if (attempt === retries) {
-        console.error('[DB] All connection attempts failed.');
+        log.error('All connection attempts failed.');
         throw error;
       }
       
       // Wait before retrying (exponential backoff)
       const waitTime = attempt * 2000;
-      console.log(`[DB] Retrying in ${waitTime / 1000}s...`);
+      log.warn(`Retrying in ${waitTime / 1000}s...`);
       await new Promise(resolve => setTimeout(resolve, waitTime));
     }
   }
@@ -97,9 +98,9 @@ const createIndexes = async () => {
     await db.collection('users').createIndex({ userId: 1 }, { unique: true });
     await db.collection('users').createIndex({ email: 1 }, { unique: true });
 
-    console.log('Database indexes created successfully');
+    log.success('Database indexes created successfully');
   } catch (error) {
-    console.error('Error creating indexes:', error);
+    log.error('Error creating indexes:', error);
   }
 };
 
@@ -113,7 +114,7 @@ const getDB = () => {
 const closeDB = async () => {
   if (client) {
     await client.close();
-    console.log('MongoDB connection closed');
+    log.info('MongoDB connection closed');
   }
 };
 

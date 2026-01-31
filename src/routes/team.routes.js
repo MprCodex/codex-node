@@ -4,7 +4,9 @@ const { body, validationResult } = require('express-validator');
 const { Models } = require('../models');
 const { authMiddleware } = require('../middleware/auth');
 const { verifyTeamMember, verifyTeamAdmin } = require('../middleware/teamAuth');
+const { createLogger } = require('../utils/logger');
 
+const log = createLogger('TeamAPI');
 const router = express.Router();
 
 // All routes require authentication
@@ -49,7 +51,7 @@ router.post('/', [
       team
     });
   } catch (error) {
-    console.error('Create team error:', error);
+    log.error(`Create team error: ${error.message}`);
     res.status(500).json({ error: 'Failed to create team' });
   }
 });
@@ -68,7 +70,7 @@ router.get('/', async (req, res) => {
 
     res.json({ teams });
   } catch (error) {
-    console.error('Get teams error:', error);
+    log.error(`Get teams error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get teams' });
   }
 });
@@ -77,17 +79,11 @@ router.get('/', async (req, res) => {
  * GET /api/teams/:teamId
  * Get team details
  */
-router.get('/:teamId', (req, res, next) => {
-  console.log('=== GET /api/teams/:teamId route hit ===');
-  console.log('Params:', req.params);
-  console.log('User from auth:', req.user);
-  next();
-}, verifyTeamMember, async (req, res) => {
-  console.log('=== Inside route handler ===');
+router.get('/:teamId', verifyTeamMember, async (req, res) => {
   try {
     res.json({ team: req.team });
   } catch (error) {
-    console.error('Get team error:', error);
+    log.error(`Get team error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get team' });
   }
 });
@@ -148,7 +144,7 @@ router.post('/:teamId/members', verifyTeamAdmin, [
       }
     });
   } catch (error) {
-    console.error('Add member error:', error);
+    log.error(`Add member error: ${error.message}`);
     res.status(500).json({ error: 'Failed to add member' });
   }
 });
@@ -176,7 +172,7 @@ router.delete('/:teamId/members/:userId', verifyTeamAdmin, async (req, res) => {
 
     res.json({ message: 'Member removed successfully' });
   } catch (error) {
-    console.error('Remove member error:', error);
+    log.error(`Remove member error: ${error.message}`);
     res.status(500).json({ error: 'Failed to remove member' });
   }
 });
@@ -212,7 +208,7 @@ router.patch('/:teamId', verifyTeamAdmin, [
       team: updatedTeam
     });
   } catch (error) {
-    console.error('Update team error:', error);
+    log.error(`Update team error: ${error.message}`);
     res.status(500).json({ error: 'Failed to update team' });
   }
 });

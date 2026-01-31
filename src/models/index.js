@@ -1,6 +1,17 @@
 const { getDB } = require('../config/database');
+const { createLogger } = require('../utils/logger');
+
+const log = createLogger('Models');
 
 class Models {
+  /**
+   * Get the database instance
+   * @returns {Db} MongoDB database instance
+   */
+  static getDB() {
+    return getDB();
+  }
+
   // Users collection
   static users() {
     return getDB().collection('users');
@@ -36,11 +47,21 @@ class Models {
     return getDB().collection('containerPool');
   }
 
+  // Project files collection - tracks files in projects for quick access
+  static projectFiles() {
+    return getDB().collection('projectFiles');
+  }
+
+  // Container events collection - tracks container lifecycle events
+  static containerEvents() {
+    return getDB().collection('containerEvents');
+  }
+
   /**
-   * Initialize database indexes for container collections
+   * Initialize all database indexes
    * Should be called during server startup
    */
-  static async initializeContainerIndexes() {
+  static async initializeIndexes() {
     const db = getDB();
     
     // Container mappings indexes
@@ -60,13 +81,56 @@ class Models {
       { key: { status: 1 } }
     ]);
 
-    // Update projects collection with container indexes
+    // Project files indexes
+    await db.collection('projectFiles').createIndexes([
+      { key: { fileId: 1 }, unique: true },
+      { key: { projectId: 1 } },
+      { key: { projectId: 1, path: 1 }, unique: true },
+      { key: { projectId: 1, type: 1 } },
+      { key: { lockedBy: 1 }, sparse: true }
+    ]);
+
+    // Container events indexes
+    await db.collection('containerEvents').createIndexes([
+      { key: { eventId: 1 }, unique: true },
+      { key: { containerId: 1 } },
+      { key: { projectId: 1 } },
+      { key: { eventType: 1 } },
+      { key: { timestamp: 1 }, expireAfterSeconds: 86400 * 30 } // TTL: 30 days
+    ]);
+
+    // Projects collection indexes
     await db.collection('projects').createIndexes([
+      { key: { projectId: 1 }, unique: true },
+      { key: { teamId: 1 } },
       { key: { 'container.containerId': 1 }, sparse: true },
       { key: { 'container.status': 1 }, sparse: true }
     ]);
 
-    console.log('Container indexes initialized');
+    // File locks indexes
+    await db.collection('fileLocks').createIndexes([
+      { key: { projectId: 1, filename: 1 }, unique: true },
+      { key: { lockedBy: 1 } },
+      { key: { socketId: 1 } },
+      { key: { timestamp: 1 }, expireAfterSeconds: 3600 } // TTL: 1 hour stale locks
+    ]);
+
+    // Sessions indexes
+    await db.collection('sessions').createIndexes([
+      { key: { socketId: 1 }, unique: true },
+      { key: { userId: 1 } },
+      { key: { projectId: 1 } },
+      { key: { lastActivity: 1 }, expireAfterSeconds: 86400 } // TTL: 24 hours
+    ]);
+
+    log.info('All database indexes initialized');
+  }
+
+  /**
+   * @deprecated Use initializeIndexes() instead
+   */
+  static async initializeContainerIndexes() {
+    return this.initializeIndexes();
   }
 }
 

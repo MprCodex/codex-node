@@ -1,50 +1,102 @@
+const { AppError, isOperationalError, normalizeError } = require('../utils/errors');
+const { createLogger } = require('../utils/logger');
+
+const log = createLogger('Error');
+
+/**
+ * Centralized error handler middleware
+ * Provides consistent error responses and logging
+ */
 const errorHandler = (err, req, res, next) => {
-  console.error('Error:', err);
+  // Normalize error to AppError
+  const error = normalizeError(err);
+  
+  // Log error details
+  const logData = {
+    message: error.message,
+    code: error.code,
+    statusCode: error.statusCode,
+    path: req.path,
+    method: req.method,
+    userId: req.user?.userId,
+    ip: req.ip,
+    timestamp: new Date().toISOString()
+  };
 
-  // Mongoose validation error
-  if (err.name === 'ValidationError') {
-    return res.status(400).json({
-      error: 'Validation Error',
-      details: Object.values(err.errors).map(e => e.message)
-    });
+  // Log stack trace for non-operational errors
+  if (!isOperationalError(err)) {
+    logData.stack = err.stack;
+    log.error(`Unexpected error: ${JSON.stringify(logData)}`);
+  } else if (error.statusCode >= 500) {
+    log.error(`Server error: ${JSON.stringify(logData)}`);
+  } else if (process.env.NODE_ENV === 'development') {
+    log.warn(`Client error: ${JSON.stringify(logData)}`);
   }
 
-  // MongoDB duplicate key error
-  if (err.code === 11000) {
-    const field = Object.keys(err.keyPattern)[0];
-    return res.status(409).json({
-      error: 'Duplicate Entry',
-      message: `${field} already exists`
-    });
+  // Send response
+  const response = {
+    error: error.message,
+    code: error.code,
+    ...(error.details && { details: error.details })
+  };
+
+  // Include stack trace in development
+  if (process.env.NODE_ENV === 'development' && err.stack) {
+    response.stack = err.stack;
   }
 
-  // JWT errors
-  if (err.name === 'JsonWebTokenError') {
-    return res.status(401).json({
-      error: 'Invalid Token',
-      message: err.message
-    });
+  // Set retry-after header if applicable
+  if (error.retryAfter) {
+    res.set('Retry-After', error.retryAfter);
   }
 
-  if (err.name === 'TokenExpiredError') {
-    return res.status(401).json({
-      error: 'Token Expired',
-      message: 'Please login again'
-    });
-  }
+  res.status(error.statusCode).json(response);
+};
 
-  // Custom application errors
-  if (err.statusCode) {
-    return res.status(err.statusCode).json({
-      error: err.message || 'Application Error'
-    });
-  }
-
-  // Default server error
-  res.status(500).json({
-    error: 'Internal Server Error',
-    message: process.env.NODE_ENV === 'development' ? err.message : 'Something went wrong'
+/**
+ * 404 handler for undefined routes
+ */
+const notFoundHandler = (req, res, next) => {
+  res.status(404).json({
+    error: 'Not found',
+    code: 'ROUTE_NOT_FOUND',
+    path: req.path
   });
 };
 
-module.exports = errorHandler;
+/**
+ * Request logger middleware
+ */
+const requestLogger = (req, res, next) => {
+  const start = Date.now();
+  
+  res.on('finish', () => {
+    const duration = Date.now() - start;
+    const logLevel = res.statusCode >= 400 ? 'warn' : 'info';
+    
+    const logData = {
+      method: req.method,
+      path: req.path,
+      statusCode: res.statusCode,
+      duration: `${duration}ms`,
+      userId: req.user?.userId,
+      ip: req.ip
+    };
+
+    if (process.env.NODE_ENV !== 'test') {
+      if (logLevel === 'warn') {
+        log.warn(JSON.stringify(logData));
+      } else if (process.env.LOG_REQUESTS === 'true') {
+        log.info(JSON.stringify(logData));
+      }
+    }
+  });
+
+  next();
+};
+
+module.exports = { 
+  errorHandler, 
+  notFoundHandler,
+  requestLogger 
+};

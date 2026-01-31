@@ -6,6 +6,7 @@ const { authMiddleware } = require('../middleware/auth');
 const { verifyProjectAccess } = require('../middleware/teamAuth');
 const containerService = require('../services/containerService');
 const containerConfig = require('../config/containerConfig');
+const { projectLogger: log } = require('../utils/logger');
 
 const router = express.Router();
 
@@ -37,7 +38,9 @@ router.post('/', [
     const team = await Models.teams().findOne({ teamId });
     if (!team) return res.status(404).json({ error: 'Team not found' });
 
-    const isMember = team.members.some(m => m.userId === userId);
+    // Use String() for type-safe comparison
+    const userIdStr = String(userId);
+    const isMember = team.members.some(m => String(m.userId) === userIdStr);
     if (!isMember) return res.status(403).json({ error: 'Not a team member' });
 
     const projectId = uuidv4();
@@ -93,7 +96,7 @@ router.post('/', [
         error: null
       };
     } catch (containerError) {
-      console.error('Container assignment failed:', containerError.message);
+      log.error(`Container assignment failed: ${containerError.message}`);
       project.container.status = 'error';
       project.container.error = containerError.message;
       
@@ -110,7 +113,7 @@ router.post('/', [
       container: containerDetails
     });
   } catch (error) {
-    console.error('Create project error:', error);
+    log.error(`Create project error: ${error.message}`);
     res.status(500).json({ error: 'Failed to create project' });
   }
 });
@@ -130,7 +133,7 @@ router.get('/', async (req, res) => {
 
     res.json({ projects });
   } catch (error) {
-    console.error('List projects error:', error);
+    log.error(`List projects error: ${error.message}`);
     res.status(500).json({ error: 'Failed to list projects' });
   }
 });
@@ -143,7 +146,7 @@ router.get('/:projectId', verifyProjectAccess, async (req, res) => {
   try {
     res.json({ project: req.project });
   } catch (error) {
-    console.error('Get project error:', error);
+    log.error(`Get project error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get project' });
   }
 });
@@ -175,7 +178,7 @@ router.patch('/:projectId', verifyProjectAccess, [
 
     res.json({ message: 'Project updated', project: updated });
   } catch (error) {
-    console.error('Update project error:', error);
+    log.error(`Update project error: ${error.message}`);
     res.status(500).json({ error: 'Failed to update project' });
   }
 });
@@ -189,7 +192,7 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
     const { project, team } = req;
     const { userId } = req.user;
 
-    const member = team.members.find(m => m.userId === userId);
+    const member = team.members.find(m => String(m.userId) === String(userId));
     if (!member || !['owner', 'admin'].includes(member.role)) {
       return res.status(403).json({ error: 'Admin access required to delete project' });
     }
@@ -198,7 +201,7 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
     try {
       await containerService.releaseContainer(project.projectId, true);
     } catch (containerError) {
-      console.error('Error releasing container:', containerError.message);
+      log.error(`Error releasing container: ${containerError.message}`);
       // Continue with deletion even if container release fails
     }
 
@@ -207,7 +210,7 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
 
     res.json({ message: 'Project deleted' });
   } catch (error) {
-    console.error('Delete project error:', error);
+    log.error(`Delete project error: ${error.message}`);
     res.status(500).json({ error: 'Failed to delete project' });
   }
 });
@@ -236,7 +239,7 @@ router.get('/:projectId/container', verifyProjectAccess, async (req, res) => {
 
     res.json({ container });
   } catch (error) {
-    console.error('Get container error:', error);
+    log.error(`Get container error: ${error.message}`);
     res.status(500).json({ error: 'Failed to get container info' });
   }
 });
@@ -274,7 +277,7 @@ router.post('/:projectId/container/start', verifyProjectAccess, async (req, res)
       container
     });
   } catch (error) {
-    console.error('Start container error:', error);
+    log.error(`Start container error: ${error.message}`);
     res.status(500).json({ error: 'Failed to start container' });
   }
 });
@@ -295,7 +298,7 @@ router.post('/:projectId/container/stop', verifyProjectAccess, async (req, res) 
       status: pause ? 'paused' : 'stopped'
     });
   } catch (error) {
-    console.error('Stop container error:', error);
+    log.error(`Stop container error: ${error.message}`);
     res.status(500).json({ error: 'Failed to stop container' });
   }
 });
@@ -322,7 +325,7 @@ router.post('/:projectId/container/exec', verifyProjectAccess, [
       stderr: result.stderr
     });
   } catch (error) {
-    console.error('Exec command error:', error);
+    log.error(`Exec command error: ${error.message}`);
     res.status(500).json({ error: 'Failed to execute command' });
   }
 });
@@ -346,7 +349,7 @@ router.post('/:projectId/container/sync', verifyProjectAccess, async (req, res) 
 
     res.json({ message: `Files synced ${direction}` });
   } catch (error) {
-    console.error('Sync files error:', error);
+    log.error(`Sync files error: ${error.message}`);
     res.status(500).json({ error: 'Failed to sync files' });
   }
 });
@@ -370,7 +373,7 @@ router.post('/:projectId/container/reassign', verifyProjectAccess, async (req, r
     try {
       await containerService.releaseContainer(project.projectId, true);
     } catch (releaseError) {
-      console.warn('Error releasing old container:', releaseError.message);
+      log.warn(`Error releasing old container: ${releaseError.message}`);
     }
 
     // Assign new container
@@ -385,7 +388,7 @@ router.post('/:projectId/container/reassign', verifyProjectAccess, async (req, r
       container: containerDetails
     });
   } catch (error) {
-    console.error('Reassign container error:', error);
+    log.error(`Reassign container error: ${error.message}`);
     res.status(500).json({ error: 'Failed to reassign container' });
   }
 });

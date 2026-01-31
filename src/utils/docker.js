@@ -2,6 +2,7 @@ const { spawn, spawnSync, execSync } = require('child_process');
 const fs = require('fs').promises;
 const path = require('path');
 const containerConfig = require('../config/containerConfig');
+const { dockerLogger: log } = require('./logger');
 
 class DockerUtils {
   /**
@@ -11,7 +12,7 @@ class DockerUtils {
     return new Promise((resolve, reject) => {
       const imageName = `proj-${projectId}-${type}`;
       
-      console.log(`Building Docker image: ${imageName}`);
+      log.info(`Building Docker image: ${imageName}`);
       
       const buildProcess = spawn('docker', [
         'build',
@@ -25,12 +26,12 @@ class DockerUtils {
 
       buildProcess.stdout.on('data', (data) => {
         stdout += data.toString();
-        console.log(`Build: ${data.toString()}`);
+        log.debug(`Build: ${data.toString().trim()}`);
       });
 
       buildProcess.stderr.on('data', (data) => {
         stderr += data.toString();
-        console.error(`Build Error: ${data.toString()}`);
+        log.error(`Build Error: ${data.toString().trim()}`);
       });
 
       buildProcess.on('close', (code) => {
@@ -91,7 +92,7 @@ class DockerUtils {
       const pauseProcess = spawnSync('docker', ['pause', containerId]);
       
       if (pauseProcess.status === 0) {
-        console.log(`Container ${containerId} paused`);
+        log.debug(`Container ${containerId} paused`);
         resolve();
       } else {
         reject(new Error(`Failed to pause container: ${pauseProcess.stderr.toString()}`));
@@ -107,7 +108,7 @@ class DockerUtils {
       const unpauseProcess = spawnSync('docker', ['unpause', containerId]);
       
       if (unpauseProcess.status === 0) {
-        console.log(`Container ${containerId} unpaused`);
+        log.debug(`Container ${containerId} unpaused`);
         resolve();
       } else {
         reject(new Error(`Failed to unpause container: ${unpauseProcess.stderr.toString()}`));
@@ -123,7 +124,7 @@ class DockerUtils {
       const startProcess = spawnSync('docker', ['start', containerId]);
       
       if (startProcess.status === 0) {
-        console.log(`Container ${containerId} started`);
+        log.debug(`Container ${containerId} started`);
         resolve();
       } else {
         reject(new Error(`Failed to start container: ${startProcess.stderr.toString()}`));
@@ -139,7 +140,7 @@ class DockerUtils {
       const stopProcess = spawnSync('docker', ['stop', containerId]);
       
       if (stopProcess.status === 0) {
-        console.log(`Container ${containerId} stopped`);
+        log.debug(`Container ${containerId} stopped`);
         resolve();
       } else {
         reject(new Error(`Failed to stop container: ${stopProcess.stderr.toString()}`));
@@ -270,7 +271,7 @@ class DockerUtils {
       args.push(imageName);
       args.push('tail', '-f', '/dev/null');
 
-      console.log(`Creating pool container: ${containerName} (${type})`);
+      log.debug(`Creating pool container: ${containerName} (${type})`);
       
       const runProcess = spawn('docker', args);
 
@@ -287,7 +288,7 @@ class DockerUtils {
 
       runProcess.on('close', (code) => {
         if (code === 0 && containerId) {
-          console.log(`Pool container created: ${containerName} (ID: ${containerId.substring(0, 12)})`);
+          log.info(`Pool container created: ${containerName} (ID: ${containerId.substring(0, 12)})`);
           resolve({
             containerId: containerId.substring(0, 12),
             containerName,
@@ -325,10 +326,10 @@ class DockerUtils {
         ]);
 
         if (copyProcess.status !== 0) {
-          console.warn(`Copy to container warning: ${copyProcess.stderr?.toString()}`);
+          log.warn(`Copy to container warning: ${copyProcess.stderr?.toString()}`);
         }
 
-        console.log(`Container ${containerId} assigned to project at ${projectPath}`);
+        log.debug(`Container ${containerId} assigned to project at ${projectPath}`);
         resolve();
       } catch (error) {
         reject(new Error(`Failed to assign container to project: ${error.message}`));
@@ -354,11 +355,11 @@ class DockerUtils {
         if (copyProcess.status !== 0) {
           const stderr = copyProcess.stderr?.toString();
           if (stderr && !stderr.includes('No such container')) {
-            console.warn(`Sync from container warning: ${stderr}`);
+            log.warn(`Sync from container warning: ${stderr}`);
           }
         }
 
-        console.log(`Container ${containerId} synced to ${projectPath}`);
+        log.debug(`Container ${containerId} synced to ${projectPath}`);
         resolve();
       } catch (error) {
         reject(new Error(`Failed to sync container to host: ${error.message}`));
@@ -377,7 +378,7 @@ class DockerUtils {
         // Clear workspace directory
         const result = await this.execInContainer(containerId, 'rm -rf /workspace/* /workspace/.*  2>/dev/null || true');
         
-        console.log(`Container ${containerId} workspace reset`);
+        log.debug(`Container ${containerId} workspace reset`);
         resolve();
       } catch (error) {
         reject(new Error(`Failed to reset container: ${error.message}`));
@@ -404,7 +405,7 @@ class DockerUtils {
       // Reset workspace
       await this.resetContainer(containerId);
 
-      console.log(`Container ${containerId} recycled successfully`);
+      log.debug(`Container ${containerId} recycled successfully`);
     } catch (error) {
       throw new Error(`Failed to recycle container: ${error.message}`);
     }
@@ -429,7 +430,7 @@ class DockerUtils {
         await this.pauseContainer(containerId);
       }
 
-      console.log(`Container ${containerId} released`);
+      log.debug(`Container ${containerId} released`);
     } catch (error) {
       throw new Error(`Failed to release container: ${error.message}`);
     }
@@ -638,11 +639,11 @@ class DockerUtils {
       try {
         await this.execInContainer(containerId, cmd);
       } catch (error) {
-        console.warn(`Warmup command failed: ${cmd}`, error.message);
+        log.warn(`Warmup command failed: ${cmd} - ${error.message}`);
       }
     }
 
-    console.log(`Container ${containerId} warmed up (${type})`);
+    log.debug(`Container ${containerId} warmed up (${type})`);
   }
 
   // ============================================
@@ -727,7 +728,7 @@ class DockerUtils {
       ]);
 
       if (createResult.status === 0) {
-        console.log(`Docker network created: ${network}`);
+        log.info(`Docker network created: ${network}`);
         resolve();
       } else {
         reject(new Error(`Failed to create network: ${createResult.stderr?.toString()}`));
@@ -751,7 +752,7 @@ class DockerUtils {
       }
 
       // Pull image
-      console.log(`Pulling Docker image: ${imageName}`);
+      log.info(`Pulling Docker image: ${imageName}`);
       const pullProcess = spawn('docker', ['pull', imageName]);
 
       let stderr = '';
@@ -762,7 +763,7 @@ class DockerUtils {
 
       pullProcess.on('close', (code) => {
         if (code === 0) {
-          console.log(`Image pulled: ${imageName}`);
+          log.info(`Image pulled: ${imageName}`);
           resolve();
         } else {
           reject(new Error(`Failed to pull image ${imageName}: ${stderr}`));
