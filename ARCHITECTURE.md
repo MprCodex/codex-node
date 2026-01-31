@@ -43,7 +43,14 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
 ┌────────────▼──────────────────────────────────────┐
 │              Container Pool Layer                  │
 │  ┌──────────────────────────────────────────────┐ │
-│  │        Container Pool Manager                 │ │
+│  │     Container Manager (Dual Mode)             │ │
+│  │                                               │ │
+│  │  Mode 1: On-Demand (Default)                  │ │
+│  │  - No containers at startup                   │ │
+│  │  - Create when project starts                 │ │
+│  │  - Persistent project-container mapping       │ │
+│  │                                               │ │
+│  │  Mode 2: Pool (ENABLE_CONTAINER_POOL=true)    │ │
 │  │  ┌─────────┐ ┌─────────┐ ┌─────────┐        │ │
 │  │  │ Python  │ │ Next.js │ │ Node.js │        │ │
 │  │  │ (3 ready)│ │ (3 ready)│ │ (3 ready)│       │ │
@@ -51,8 +58,10 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
 │  └──────────────────────────────────────────────┘ │
 │  ┌──────────────────────────────────────────────┐ │
 │  │      Background Jobs                          │ │
-│  │  - Pool Monitor (health checks, refill)       │ │
-│  │  - Idle Checker (pause inactive containers)   │ │
+│  │  - Resource Monitor (system stats)            │ │
+│  │  - Pool Monitor (health checks, refill)*      │ │
+│  │  - Idle Checker (pause inactive containers)*  │ │
+│  │  * Only active in pool mode                   │ │
 │  └──────────────────────────────────────────────┘ │
 └────────────┬──────────────────────────────────────┘
              │
@@ -141,22 +150,34 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
   - Command execution relay
   - Log streaming
 
-### 5. Container Pool Layer
-- **Container Pool Manager**:
+### 5. Container Management Layer
+- **Dual-Mode Architecture**:
+  - **On-Demand Mode** (default): Containers created only when projects need them
+  - **Pool Mode** (opt-in): Pre-warmed containers for instant allocation
+  
+- **On-Demand Container Service** (`ENABLE_CONTAINER_POOL=false`):
+  - No containers running at startup (only images verified)
+  - Creates container when project starts
+  - Persistent container-project mapping in MongoDB
+  - Same container reused for same project across sessions
+  - Auto-resume paused/stopped containers
+  
+- **Container Pool Manager** (`ENABLE_CONTAINER_POOL=true`):
   - Pre-warms containers for instant allocation
   - Maintains configured pool size per type
   - Handles container recycling
   - Health monitoring and replacement
   
 - **Container Service**:
-  - Assigns containers from pool to projects
+  - Automatically routes to on-demand or pool based on config
   - Manages container lifecycle (start/pause/stop)
   - Handles file sync between host and container
   - Executes commands in containers
   
 - **Background Jobs**:
-  - **Pool Monitor**: Health checks, auto-refill
-  - **Idle Checker**: Pauses inactive containers
+  - **Resource Monitor**: System stats, always active
+  - **Pool Monitor**: Health checks, auto-refill (pool mode only)
+  - **Idle Checker**: Pauses inactive containers (pool mode only)
 
 ### 6. Data Persistence Layer
 - **MongoDB Collections**:
@@ -180,8 +201,39 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
   - Network isolation (codex-network)
   - Pre-built images (python, nextjs, nodejs)
 
-## Container Pool Architecture
+## Container Architecture
 
+The system supports two container management modes, configurable via `ENABLE_CONTAINER_POOL`:
+
+### On-Demand Mode (Default)
+```
+┌──────────────────────────────────────────────────────────────────┐
+│              On-Demand Container Service                          │
+│                                                                   │
+│  Startup: Only verify Docker images exist (no running containers) │
+│                                                                   │
+│  ┌────────────────────────────────────────────────────────────┐ │
+│  │                 Container-Project Mapping (MongoDB)         │ │
+│  │                                                             │ │
+│  │   projectId: abc123  ──────▶  containerId: xyz789          │ │
+│  │   projectId: def456  ──────▶  containerId: uvw123          │ │
+│  │                                                             │ │
+│  └────────────────────────────────────────────────────────────┘ │
+│                                                                   │
+│  Lifecycle:                                                       │
+│  ┌─────────────┐    ┌──────────────┐    ┌──────────────┐        │
+│  │Project Start│───▶│Check Mapping │───▶│Container     │        │
+│  └─────────────┘    └──────────────┘    │Exists?       │        │
+│                            │            └──────┬───────┘        │
+│                            │                   │                 │
+│                     ┌──────▼───────┐    ┌──────▼───────┐        │
+│                     │ Yes: Resume  │    │ No: Create   │        │
+│                     │ if paused    │    │ New Container│        │
+│                     └──────────────┘    └──────────────┘        │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+### Pool Mode (ENABLE_CONTAINER_POOL=true)
 ```
 ┌──────────────────────────────────────────────────────────────────┐
 │                    Container Pool Manager                         │
@@ -211,17 +263,45 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
 └──────────────────────────────────────────────────────────────────┘
 ```
 
+### Mode Comparison
+| Aspect | On-Demand (Default) | Pool Mode |
+|--------|--------------------|-----------|
+| Startup | Fast (no containers) | Slow (creates 9 containers) |
+| Memory at Idle | Low | High (9 containers running) |
+| Project Start | ~2-5 seconds | Instant |
+| Container Reuse | Same container per project | Recycled containers |
+| Best For | Development, low traffic | Production, high traffic |
+
 ### Container States
-| State | Description |
-|-------|-------------|
-| `ready` | In pool, available for assignment |
-| `active` | Assigned to project, running |
-| `paused` | No active sessions, container paused |
-| `idle` | Long idle, container stopped |
-| `recycling` | Being cleaned for return to pool |
-| `unhealthy` | Failed health checks |
+| State | Description | Mode |
+|-------|-------------|------|
+| `ready` | In pool, available for assignment | Pool only |
+| `active` | Assigned to project, running | Both |
+| `paused` | No active sessions, container paused | Both |
+| `stopped` | Container stopped but mapping preserved | On-demand |
+| `idle` | Long idle, container stopped | Pool only |
+| `recycling` | Being cleaned for return to pool | Pool only |
+| `unhealthy` | Failed health checks | Pool only |
 
 ### Assignment Flow
+
+**On-Demand Mode:**
+```
+1. Project created/user joins
+2. Check MongoDB for existing container mapping
+3a. If mapping exists:
+    - Check container status
+    - Resume if paused/stopped
+    - Return existing container
+3b. If no mapping:
+    - Create new container
+    - Store mapping in MongoDB
+    - Copy project files to container
+4. Update project with container info
+5. Container status → active
+```
+
+**Pool Mode:**
 ```
 1. Project created/user joins
 2. Request container from pool
@@ -234,6 +314,17 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
 ```
 
 ### Release Flow
+
+**On-Demand Mode:**
+```
+1. User disconnects / session ends
+2. Sync files from container to host
+3. Pause container (preserve state)
+4. Keep container mapping (reuse later)
+5. Update project status
+```
+
+**Pool Mode:**
 ```
 1. User disconnects / project deleted
 2. Sync files from container to host
@@ -404,9 +495,16 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
 - Error rates and types
 
 ### Logging Strategy
-- Structured JSON logs
-- Log levels: ERROR, WARN, INFO, DEBUG
-- Request/response logging
+- **Async-Safe Logger**: Uses `setImmediate()` to defer I/O, preventing blocking of async operations
+- **Module-Tagged Logs**: Each component has a dedicated logger (Server, DB, Docker, Socket, etc.)
+- **Structured Format**: `TIMESTAMP LEVEL [MODULE] message`
+- **Log Levels**: ERROR, WARN, INFO, DEBUG, TRACE (configurable via `LOG_LEVEL` env)
+- **ANSI Colors**: Color-coded output for easy visual parsing in development
+- **Pre-configured Loggers**:
+  - `serverLogger`, `dbLogger`, `dockerLogger`, `socketLogger`
+  - `authLogger`, `fileLogger`, `containerLogger`, `poolLogger`
+  - `portLogger`, `projectLogger`, `terminalLogger`, `resourceLogger`
+- Request/response logging (optional via `ENABLE_REQUEST_LOGGING`)
 - Container build logs
 - Database operation logs
 - WebSocket event logs
@@ -438,6 +536,7 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
 | Auth | JWT | Authentication |
 | Validation | express-validator | Input validation |
 | Security | Helmet, bcrypt | Security headers, password hashing |
+| Logging | Custom async-safe logger | Non-blocking, module-tagged logs |
 
 ## Development Environment Setup
 
