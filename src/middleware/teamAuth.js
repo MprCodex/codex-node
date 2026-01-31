@@ -4,22 +4,43 @@ const { Models } = require('../models');
  * Verify user is member of the team
  */
 const verifyTeamMember = async (req, res, next) => {
+  console.log('=== verifyTeamMember middleware triggered ===');
+  console.log('Params:', req.params);
+  console.log('User:', req.user);
+  
   try {
     const { teamId } = req.params;
-    const { userId } = req.user;
+     // Log raw teamId details to detect invisible/extra characters
+    const teamIdStr = String(teamId);
+    const teamIdCodes = Array.from(teamIdStr).map(c => c.charCodeAt(0));
+    console.log('teamId details:', { teamId: teamIdStr, length: teamIdStr.length, charCodes: teamIdCodes });
+
+    console.log('Verifying team member:', { teamId, userId, userIdType: typeof userId });
 
     const team = await Models.teams().findOne({ teamId });
 
     if (!team) {
+      console.log('Team not found for teamId:', teamId);
       return res.status(404).json({ error: 'Team not found' });
     }
 
-    const isMember = team.members.some(member => member.userId === userId);
+    console.log('Team found:', { 
+      teamId: team.teamId, 
+      memberCount: team.members.length,
+      memberUserIds: team.members.map(m => ({ userId: m.userId, type: typeof m.userId, role: m.role }))
+    });
+
+    const isMember = team.members.some(member => {
+      console.log('Comparing:', { memberUserId: member.userId, reqUserId: userId, equal: member.userId === userId });
+      return member.userId === userId;
+    });
 
     if (!isMember) {
+      console.log('User not found as team member');
       return res.status(403).json({ error: 'Not a team member' });
     }
 
+    console.log('User verified as team member');
     req.team = team;
     next();
   } catch (error) {

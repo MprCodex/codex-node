@@ -1,0 +1,391 @@
+{
+  "v": 1,
+  "name": "CodeX API Collection",
+  "folders": [
+    {
+      "v": 1,
+      "name": "Authentication",
+      "requests": [
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/auth/register",
+          "name": "Register User",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"username\": \"testuser\",\n  \"email\": \"test@example.com\",\n  \"password\": \"password123\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/auth/login",
+          "name": "Login User",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"email\": \"test@example.com\",\n  \"password\": \"password123\"\n}"
+          }
+        }
+      ]
+    },
+    {
+      "v": 1,
+      "name": "Teams",
+      "requests": [
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/teams",
+          "name": "List Teams",
+          "method": "GET",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/teams/<<teamId>>",
+          "name": "Get Team",
+          "method": "GET",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/teams",
+          "name": "Create Team",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"name\": \"My New Team\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/teams/<<teamId>>/members",
+          "name": "Add Team Member",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"userEmail\": \"member@example.com\",\n  \"role\": \"member\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/teams/<<teamId>>/members/<<userId>>",
+          "name": "Remove Team Member",
+          "method": "DELETE",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/teams/<<teamId>>",
+          "name": "Update Team",
+          "method": "PATCH",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"name\": \"Updated Team Name\"\n}"
+          }
+        }
+      ]
+    },
+    {
+      "v": 1,
+      "name": "Projects",
+      "requests": [
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/projects",
+          "name": "List Projects",
+          "method": "GET",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/projects/<<projectId>>",
+          "name": "Get Project",
+          "method": "GET",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/projects",
+          "name": "Create Project",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"name\": \"My New Project\",\n  \"description\": \"Project description\",\n  \"teamId\": \"<<teamId>>\",\n  \"template\": \"node-express\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/projects/<<projectId>>",
+          "name": "Update Project",
+          "method": "PATCH",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"name\": \"Updated Project Name\",\n  \"description\": \"Updated description\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/projects/<<projectId>>",
+          "name": "Delete Project",
+          "method": "DELETE",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "v": 1,
+      "name": "Files",
+      "requests": [
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/files/<<projectId>>",
+          "name": "Get File Tree",
+          "method": "GET",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/files/<<projectId>>/read",
+          "name": "Read File",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"filePath\": \"src/index.js\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/files/<<projectId>>/write",
+          "name": "Write File",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"filePath\": \"src/index.js\",\n  \"content\": \"console.log('Hello World');\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/files/<<projectId>>/create",
+          "name": "Create File/Directory",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"path\": \"src/utils\",\n  \"type\": \"directory\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/files/<<projectId>>/delete",
+          "name": "Delete File/Directory",
+          "method": "DELETE",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"path\": \"src/temp.js\"\n}"
+          }
+        }
+      ]
+    },
+    {
+      "v": 1,
+      "name": "Health Check",
+      "requests": [
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/health",
+          "name": "Health Check",
+          "method": "GET",
+          "headers": []
+        }
+      ]
+    }
+  ],
+  "environments": [
+    {
+      "name": "Local Development",
+      "variables": [
+        {
+          "key": "base_url",
+          "value": "http://localhost:2000"
+        },
+        {
+          "key": "token",
+          "value": "your-jwt-token-here"
+        },
+        {
+          "key": "teamId",
+          "value": "your-team-id-here"
+        },
+        {
+          "key": "projectId", 
+          "value": "your-project-id-here"
+        },
+        {
+          "key": "userId",
+          "value": "your-user-id-here"
+        }
+      ]
+    },
+    {
+      "name": "Production",
+      "variables": [
+        {
+          "key": "base_url",
+          "value": "https://your-production-url.com"
+        },
+        {
+          "key": "token",
+          "value": "your-production-jwt-token"
+        },
+        {
+          "key": "teamId",
+          "value": "production-team-id"
+        },
+        {
+          "key": "projectId",
+          "value": "production-project-id"
+        },
+        {
+          "key": "userId",
+          "value": "production-user-id"
+        }
+      ]
+    }
+  ]
+}

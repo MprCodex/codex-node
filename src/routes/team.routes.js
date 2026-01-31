@@ -77,7 +77,13 @@ router.get('/', async (req, res) => {
  * GET /api/teams/:teamId
  * Get team details
  */
-router.get('/:teamId', verifyTeamMember, async (req, res) => {
+router.get('/:teamId', (req, res, next) => {
+  console.log('=== GET /api/teams/:teamId route hit ===');
+  console.log('Params:', req.params);
+  console.log('User from auth:', req.user);
+  next();
+}, verifyTeamMember, async (req, res) => {
+  console.log('=== Inside route handler ===');
   try {
     res.json({ team: req.team });
   } catch (error) {
