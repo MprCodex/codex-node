@@ -1,6 +1,10 @@
 /**
  * Container Service
  * Handles container assignment to projects and lifecycle management
+ * 
+ * Supports two modes:
+ * 1. Pool mode (ENABLE_CONTAINER_POOL=true): Pre-warmed container pool
+ * 2. On-demand mode (ENABLE_CONTAINER_POOL=false): Create containers on demand
  */
 
 const path = require('path');
@@ -11,15 +15,37 @@ const containerConfig = require('../config/containerConfig');
 const { Models } = require('../models');
 const { containerLogger: log } = require('../utils/logger');
 
+// Lazy-load on-demand service to avoid circular dependency
+let _onDemandService = null;
+const getOnDemandService = () => {
+  if (!_onDemandService) {
+    _onDemandService = require('./onDemandContainerService');
+  }
+  return _onDemandService;
+};
+
+/**
+ * Check if pool mode is enabled
+ */
+const isPoolMode = () => process.env.ENABLE_CONTAINER_POOL === 'true';
+
 class ContainerService {
   /**
    * Assign a container to a project
+   * Uses pool mode or on-demand mode based on configuration
    * @param {string} projectId - Project ID
    * @param {string} projectType - Project type (python|nextjs|nodejs|flask|etc.)
    * @param {string} teamId - Team ID
    * @returns {Promise<Object>} Container details
    */
   async assignContainer(projectId, projectType, teamId) {
+    // Use on-demand service if pool is disabled
+    if (!isPoolMode()) {
+      log.debug(`Using on-demand container for project ${projectId}`);
+      return getOnDemandService().getOrCreateContainer(projectId, projectType, teamId);
+    }
+
+    // Pool mode - original logic follows
     // Check if project already has a container
     const existingMapping = await Models.containerMappings().findOne({ projectId });
     
@@ -120,6 +146,13 @@ class ContainerService {
    * @returns {Promise<void>}
    */
   async releaseContainer(projectId, keepContainer = true) {
+    // Use on-demand service if pool is disabled
+    if (!isPoolMode()) {
+      // In on-demand mode, we don't return to pool - we stop/pause
+      return getOnDemandService().stopContainer(projectId, keepContainer);
+    }
+
+    // Pool mode - original logic follows
     const mapping = await Models.containerMappings().findOne({ projectId });
     
     if (!mapping) {
@@ -183,6 +216,12 @@ class ContainerService {
    * @returns {Promise<Object|null>} Container details
    */
   async getProjectContainer(projectId) {
+    // Use on-demand service if pool is disabled
+    if (!isPoolMode()) {
+      return getOnDemandService().getProjectContainer(projectId);
+    }
+
+    // Pool mode
     const mapping = await Models.containerMappings().findOne({ projectId });
     
     if (!mapping) {
@@ -261,6 +300,12 @@ class ContainerService {
    * @returns {Promise<void>}
    */
   async stopContainer(projectId, pause = true) {
+    // Use on-demand service if pool is disabled
+    if (!isPoolMode()) {
+      return getOnDemandService().stopContainer(projectId, pause);
+    }
+
+    // Pool mode
     const mapping = await Models.containerMappings().findOne({ projectId });
     
     if (!mapping) {
@@ -295,6 +340,12 @@ class ContainerService {
    * @returns {Promise<Object>} Execution result
    */
   async execInContainer(projectId, command) {
+    // Use on-demand service if pool is disabled
+    if (!isPoolMode()) {
+      return getOnDemandService().execInContainer(projectId, command);
+    }
+
+    // Pool mode
     const mapping = await Models.containerMappings().findOne({ projectId });
     
     if (!mapping) {

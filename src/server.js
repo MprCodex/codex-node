@@ -22,6 +22,7 @@ const containerPool = require('./utils/containerPool');
 const poolMonitor = require('./jobs/containerPoolMonitor');
 const idleCheck = require('./jobs/containerIdleCheck');
 const resourceMonitor = require('./jobs/resourceMonitor');
+const onDemandContainerService = require('./services/onDemandContainerService');
 
 // Import new services
 const portManager = require('./utils/portManager');
@@ -113,22 +114,34 @@ const startServer = async () => {
     await portManager.initialize();
     log.success('Port manager initialized');
 
-    // Initialize container pool (optional - can be enabled in production)
+    // Initialize container system
+    // ENABLE_CONTAINER_POOL=true uses the pre-warmed pool (many containers at startup)
+    // ENABLE_CONTAINER_POOL=false uses on-demand containers (only images ready, no containers)
     if (process.env.ENABLE_CONTAINER_POOL === 'true') {
       try {
         await containerPool.initialize();
-        log.success('Container pool initialized');
+        log.success('Container pool initialized (pre-warmed mode)');
 
-        // Start background jobs
+        // Start background jobs for pool management
         poolMonitor.start();
         idleCheck.start();
-        log.success('Background jobs started');
+        log.success('Container pool background jobs started');
       } catch (containerError) {
         log.warn('Container pool initialization failed:', containerError);
-        log.warn('Container features will be limited. Ensure Docker is running and images are built.');
+        log.warn('Falling back to on-demand container mode');
+        // Fall back to on-demand mode
+        await onDemandContainerService.initialize();
+        log.success('On-demand container service initialized (fallback)');
       }
     } else {
-      log.info('Container pool disabled. Set ENABLE_CONTAINER_POOL=true to enable.');
+      // On-demand mode - just ensure images are ready, no running containers
+      try {
+        await onDemandContainerService.initialize();
+        log.success('On-demand container service initialized (no pre-created containers)');
+      } catch (containerError) {
+        log.warn('On-demand container service failed:', containerError);
+        log.warn('Container features will be limited. Ensure Docker is running and images are built.');
+      }
     }
 
     // Start resource monitor (always enabled)
