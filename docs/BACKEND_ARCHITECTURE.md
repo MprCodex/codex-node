@@ -56,7 +56,7 @@ Let's say you have 100 teams, each working on different projects:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
-│                         Host Server                                     │
+│                         Host Server                                    │
 ├──────────────┬──────────────┬──────────────┬──────────────┬────────────┤
 │  Container A │  Container B │  Container C │  Container D │  ...       │
 │  Python 3.11 │  Node.js 18  │  Python 3.9  │  Next.js 14  │            │
