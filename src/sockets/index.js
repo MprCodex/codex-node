@@ -574,6 +574,27 @@ function initializeSocketHandlers(io) {
     });
 
     /**
+     * Notepad update for collaborative note-taking
+     */
+    socket.on('note-update', async (data) => {
+      try {
+        const { content } = data;
+
+        if (!socket.currentRoom) return;
+
+        // Broadcast note update to all other users in the room
+        socket.to(socket.currentRoom).emit('note-update', {
+          content,
+          userId: socket.userId,
+          username: socket.username,
+          timestamp: Date.now()
+        });
+      } catch (error) {
+        log.error(`Note update error: ${error.message}`);
+      }
+    });
+
+    /**
      * Start streaming terminal output
      */
     socket.on('start-terminal', async (data) => {
