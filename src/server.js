@@ -24,10 +24,14 @@ const poolMonitor = require('./jobs/containerPoolMonitor');
 const idleCheck = require('./jobs/containerIdleCheck');
 const resourceMonitor = require('./jobs/resourceMonitor');
 const onDemandContainerService = require('./services/onDemandContainerService');
+const containerService = require('./services/containerService');
 
 // Import new services
 const portManager = require('./utils/portManager');
 const terminalService = require('./services/terminalService');
+
+// Flag: enable pool only if explicitly set and not disabled
+const USE_CONTAINER_POOL = process.env.ENABLE_CONTAINER_POOL === 'true' && process.env.DISABLE_CONTAINER_POOL !== 'true';
 
 const app = express();
 const server = http.createServer(app);
@@ -119,9 +123,9 @@ const startServer = async () => {
     const projectsDirReady = ensureProjectsDir();
 
     // Initialize container system
-    // ENABLE_CONTAINER_POOL=true uses the pre-warmed pool (many containers at startup)
-    // ENABLE_CONTAINER_POOL=false uses on-demand containers (only images ready, no containers)
-    if (process.env.ENABLE_CONTAINER_POOL === 'true') {
+    // USE_CONTAINER_POOL=true uses the pre-warmed pool (many containers at startup)
+    // USE_CONTAINER_POOL=false uses on-demand containers (only images ready, no containers)
+    if (USE_CONTAINER_POOL) {
       try {
         await Promise.all([
           projectsDirReady,
@@ -188,7 +192,7 @@ const gracefulShutdown = async (signal) => {
   resourceMonitor.stop();
   log.success('Resource monitor stopped');
 
-  if (process.env.ENABLE_CONTAINER_POOL === 'true') {
+  if (USE_CONTAINER_POOL) {
     poolMonitor.stop();
     idleCheck.stop();
     log.success('Container pool jobs stopped');
@@ -197,6 +201,21 @@ const gracefulShutdown = async (signal) => {
   // Cleanup terminal sessions
   terminalService.cleanup();
   log.success('Terminal sessions cleaned up');
+
+  // Stop all project containers (do not remove)
+  try {
+    const mappings = await Models.containerMappings().find({}).toArray();
+    for (const m of mappings) {
+      try {
+        await containerService.stopContainer(m.projectId, false);
+      } catch (err) {
+        log.warn(`Failed to stop container ${m.containerId}: ${err.message}`);
+      }
+    }
+    log.success('All project containers stopped');
+  } catch (err) {
+    log.error('Error stopping containers during shutdown:', err);
+  }
   
   // Close server
   server.close(async () => {
@@ -211,7 +230,7 @@ const gracefulShutdown = async (signal) => {
     }
     
     // Cleanup container pool if enabled
-    if (process.env.ENABLE_CONTAINER_POOL === 'true') {
+    if (USE_CONTAINER_POOL) {
       try {
         log.info('Cleaning up container pool...');
         await containerPool.cleanup();
