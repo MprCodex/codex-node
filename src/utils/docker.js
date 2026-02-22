@@ -368,6 +368,75 @@ class DockerUtils {
   }
 
   /**
+   * Sync a single file from host to container workspace
+   * @param {string} containerId - Container ID
+   * @param {string} projectId - Project ID
+   * @param {string} teamId - Team ID  
+   * @param {string} filename - Relative file path within the project
+   * @returns {Promise<void>}
+   */
+  static async syncFileToContainer(containerId, projectId, teamId, filename) {
+    return new Promise(async (resolve, reject) => {
+      try {
+        // Import Models dynamically to avoid circular dependency
+        const { Models } = require('../models');
+        
+        // Get project to find the correct filesystem path
+        const project = await Models.projects().findOne({ projectId });
+        
+        // Determine the project directory path
+        const projectsDir = process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects');
+        let projectDir;
+        
+        // Use project.teamId from DB if teamId param not provided
+        const effectiveTeamId = teamId || project?.teamId;
+        
+        if (project?.filesystem?.projectPath) {
+          projectDir = project.filesystem.projectPath;
+        } else if (effectiveTeamId) {
+          projectDir = path.join(projectsDir, effectiveTeamId, projectId);
+        } else {
+          projectDir = path.join(projectsDir, projectId);
+        }
+        
+        // Normalize and sanitize the filename to avoid leading slashes or path traversal
+        const normalizedPath = path
+          .normalize(filename)
+          .replace(/^(\.\.([\\/]|$))+/, '') // drop .. segments
+          .replace(/^[/\\]+/, ''); // drop leading slashes so path.join works
+
+        const hostFilePath = path.join(projectDir, normalizedPath);
+        const containerPath = `/workspace/${normalizedPath}`;
+        
+        // Create parent directory in container if needed
+        const containerDir = path.dirname(containerPath);
+        if (containerDir !== '/workspace') {
+          await this.execInContainer(containerId, `mkdir -p "${containerDir}"`);
+        }
+        
+        // Copy file to container
+        const copyProcess = spawnSync('docker', [
+          'cp',
+          hostFilePath,
+          `${containerId}:${containerPath}`
+        ]);
+
+        if (copyProcess.status !== 0) {
+          const stderr = copyProcess.stderr?.toString();
+          if (stderr) {
+            log.warn(`Sync file to container warning: ${stderr}`);
+          }
+        }
+
+        log.debug(`File ${filename} synced to container ${containerId}`);
+        resolve();
+      } catch (error) {
+        reject(new Error(`Failed to sync file to container: ${error.message}`));
+      }
+    });
+  }
+
+  /**
    * Reset container workspace (clean for reuse)
    * @param {string} containerId - Container ID
    * @returns {Promise<void>}

@@ -8,6 +8,44 @@ const { socketLogger: log } = require('../utils/logger');
 const activeSessions = new Map(); // socketId -> { userId, teamId, projectId }
 const projectStreamProcesses = new Map(); // projectId -> child_process
 const fileWatchers = new Map(); // projectId -> FSWatcher
+const fileSaveTimers = new Map(); // key: `${projectId}:${filename}` -> timeout
+
+// Debounced file save function
+function debouncedFileSave(projectId, teamId, userId, filename, content, delay = 500) {
+  const key = `${projectId}:${filename}`;
+  
+  // Clear existing timer
+  if (fileSaveTimers.has(key)) {
+    clearTimeout(fileSaveTimers.get(key));
+  }
+  
+  // Set new timer
+  const timer = setTimeout(async () => {
+    try {
+      await fileService.writeFile(projectId, userId, filename, content);
+      log.debug(`Auto-saved file: ${filename}`);
+      
+      // Sync to container - container info is in project.container
+      const project = await Models.projects().findOne({ projectId });
+      if (project && project.container && project.container.containerId) {
+        try {
+          await DockerUtils.syncFileToContainer(project.container.containerId, projectId, teamId, filename);
+          log.debug(`Synced file to container: ${filename}`);
+        } catch (syncError) {
+          log.warn(`Failed to sync file to container: ${syncError.message}`);
+        }
+      } else {
+        log.warn(`No container found for project ${projectId}`);
+      }
+    } catch (error) {
+      log.error(`Auto-save failed for ${filename}: ${error.message}`);
+    } finally {
+      fileSaveTimers.delete(key);
+    }
+  }, delay);
+  
+  fileSaveTimers.set(key, timer);
+}
 
 /**
  * Initialize Socket.io handlers
@@ -85,8 +123,30 @@ function initializeSocketHandlers(io) {
           lastActivity: new Date()
         });
 
-        // Resume project if paused
-        if (project.container?.status === 'paused' || project.container?.status === 'stopped') {
+        // Clean up any stale locks from previous sessions for this user
+        await Models.fileLocks().deleteMany({
+          teamId,
+          projectId,
+          lockedBy: socket.userId,
+          socketId: { $ne: socket.id }
+        });
+
+        // Ensure container is actually running after reconnect/restart
+        let dockerStatus = null;
+        if (project.container?.containerId) {
+          try {
+            dockerStatus = await DockerUtils.getContainerStatus(project.container.containerId);
+          } catch (statusError) {
+            log.warn(`Could not check container status: ${statusError.message}`);
+          }
+        }
+
+        const needsStart =
+          project.container?.status === 'paused' ||
+          project.container?.status === 'stopped' ||
+          (project.container?.containerId && dockerStatus !== 'running');
+
+        if (needsStart) {
           try {
             const containerDetails = await containerService.startContainer(projectId);
             socket.emit('container-status', {
@@ -157,22 +217,32 @@ function initializeSocketHandlers(io) {
         });
 
         if (existingLock) {
-          return socket.emit('file-locked', {
+          // If locked by current user, just update the timestamp
+          if (existingLock.lockedBy === socket.userId) {
+            await Models.fileLocks().updateOne(
+              { teamId, projectId, filename },
+              { $set: { socketId: socket.id, timestamp: new Date() } }
+            );
+            log.debug(`${socket.username} re-opened file: ${filename}`);
+          } else {
+            // Locked by another user
+            return socket.emit('file-locked', {
+              filename,
+              lockedBy: existingLock.lockedBy,
+              message: `File is locked by another user`
+            });
+          }
+        } else {
+          // Create new lock
+          await Models.fileLocks().insertOne({
+            teamId,
+            projectId,
             filename,
-            lockedBy: existingLock.lockedBy,
-            message: `File is locked by another user`
+            lockedBy: socket.userId,
+            socketId: socket.id,
+            timestamp: new Date()
           });
         }
-
-        // Create lock
-        await Models.fileLocks().insertOne({
-          teamId,
-          projectId,
-          filename,
-          lockedBy: socket.userId,
-          socketId: socket.id,
-          timestamp: new Date()
-        });
 
         // Update session
         await Models.sessions().updateOne(
@@ -248,16 +318,28 @@ function initializeSocketHandlers(io) {
           return socket.emit('error', { message: 'Not in a project' });
         }
 
-        // Verify user has lock
-        const lock = await Models.fileLocks().findOne({
+        // Check if file is locked
+        const existingLock = await Models.fileLocks().findOne({
           teamId,
           projectId,
-          filename,
-          lockedBy: socket.userId
+          filename
         });
 
-        if (!lock) {
-          return socket.emit('error', { message: 'You do not have lock on this file' });
+        if (existingLock && existingLock.lockedBy !== socket.userId) {
+          // Locked by another user
+          return socket.emit('error', { message: 'File is locked by another user' });
+        }
+
+        // Auto-acquire lock if not locked
+        if (!existingLock) {
+          await Models.fileLocks().insertOne({
+            teamId,
+            projectId,
+            filename,
+            lockedBy: socket.userId,
+            socketId: socket.id,
+            timestamp: new Date()
+          });
         }
 
         // Broadcast to other users in the room (except sender)
@@ -267,6 +349,9 @@ function initializeSocketHandlers(io) {
           diff,
           userId: socket.userId
         });
+
+        // Auto-save content to disk (debounced)
+        debouncedFileSave(projectId, teamId, socket.userId, filename, content);
 
         // Update last activity
         await Models.sessions().updateOne(
@@ -288,14 +373,32 @@ function initializeSocketHandlers(io) {
      */
     socket.on('create-file', async (data) => {
       try {
-        const { path, type = 'file', content = '' } = data;
-        const { teamId, projectId } = socket;
+        const { path: filePath, type = 'file', content = '' } = data;
+        const { teamId, projectId, userId } = socket;
 
         if (!teamId || !projectId) {
           return socket.emit('error', { message: 'Not in a project' });
         }
 
-        const result = await fileService.createFileOrDirectory(projectId, path, type, content);
+        const result = await fileService.createFileOrDirectory(projectId, userId, filePath, type, content);
+
+        // Sync to container - container info is in project.container
+        const project = await Models.projects().findOne({ projectId });
+        if (project && project.container && project.container.containerId) {
+          try {
+            if (type === 'file') {
+              await DockerUtils.syncFileToContainer(project.container.containerId, projectId, teamId, filePath);
+            } else {
+              // For directories, create in container
+              await DockerUtils.execInContainer(project.container.containerId, `mkdir -p "/workspace/${filePath}"`);
+            }
+            log.debug(`Synced new ${type} to container: ${filePath}`);
+          } catch (syncError) {
+            log.warn(`Failed to sync to container: ${syncError.message}`);
+          }
+        } else {
+          log.warn(`No container found for project ${projectId} - cannot sync ${type}`);
+        }
 
         // Broadcast to all team members
         io.to(socket.currentRoom).emit('file-created', {
@@ -308,7 +411,7 @@ function initializeSocketHandlers(io) {
         });
 
         socket.emit('create-file-success', result);
-        log.debug(`${socket.username} created ${type}: ${path}`);
+        log.debug(`${socket.username} created ${type}: ${filePath}`);
       } catch (error) {
         log.error(`Create file error: ${error.message}`);
         socket.emit('file-error', { 
@@ -324,17 +427,25 @@ function initializeSocketHandlers(io) {
      */
     socket.on('read-file', async (data) => {
       try {
-        const { path } = data;
-        const { teamId, projectId } = socket;
+        const { path: filePath } = data;
+        const { teamId, projectId, userId } = socket;
 
         if (!teamId || !projectId) {
           return socket.emit('error', { message: 'Not in a project' });
         }
 
-        const result = await fileService.readFile(projectId, path);
+        if (!filePath) {
+          return socket.emit('file-error', {
+            operation: 'read',
+            path: filePath,
+            message: 'Filepath is required'
+          });
+        }
+
+        const result = await fileService.readFile(projectId, userId, filePath);
 
         socket.emit('file-content', {
-          path,
+          path: filePath,
           content: result.content,
           encoding: result.encoding,
           size: result.size,
@@ -355,18 +466,31 @@ function initializeSocketHandlers(io) {
      */
     socket.on('save-file', async (data) => {
       try {
-        const { path, content } = data;
-        const { teamId, projectId } = socket;
+        const { path: filePath, content } = data;
+        const { teamId, projectId, userId } = socket;
 
         if (!teamId || !projectId) {
           return socket.emit('error', { message: 'Not in a project' });
         }
 
-        const result = await fileService.writeFile(projectId, path, content, socket.userId);
+        const result = await fileService.writeFile(projectId, userId, filePath, content);
+
+        // Sync to container - container info is in project.container
+        const project = await Models.projects().findOne({ projectId });
+        if (project && project.container && project.container.containerId) {
+          try {
+            await DockerUtils.syncFileToContainer(project.container.containerId, projectId, teamId, filePath);
+            log.debug(`Synced saved file to container: ${filePath}`);
+          } catch (syncError) {
+            log.warn(`Failed to sync saved file to container: ${syncError.message}`);
+          }
+        } else {
+          log.warn(`No container found for project ${projectId} - cannot sync save`);
+        }
 
         // Notify all team members about the save
         io.to(socket.currentRoom).emit('file-saved', {
-          path,
+          path: filePath,
           size: result.size,
           savedBy: socket.userId,
           username: socket.username,
@@ -374,7 +498,7 @@ function initializeSocketHandlers(io) {
         });
 
         socket.emit('save-file-success', result);
-        log.debug(`${socket.username} saved file: ${path}`);
+        log.debug(`${socket.username} saved file: ${filePath}`);
       } catch (error) {
         log.error(`Save file error: ${error.message}`);
         socket.emit('file-error', { 
@@ -390,8 +514,8 @@ function initializeSocketHandlers(io) {
      */
     socket.on('delete-file', async (data) => {
       try {
-        const { path } = data;
-        const { teamId, projectId } = socket;
+        const { path: filePath } = data;
+        const { teamId, projectId, userId } = socket;
 
         if (!teamId || !projectId) {
           return socket.emit('error', { message: 'Not in a project' });
@@ -401,30 +525,30 @@ function initializeSocketHandlers(io) {
         const lock = await Models.fileLocks().findOne({
           teamId,
           projectId,
-          filename: path,
+          filename: filePath,
           lockedBy: { $ne: socket.userId }
         });
 
         if (lock) {
           return socket.emit('file-error', {
             operation: 'delete',
-            path,
+            path: filePath,
             message: 'File is locked by another user'
           });
         }
 
-        const result = await fileService.deleteFileOrDirectory(projectId, path);
+        const result = await fileService.deleteFileOrDirectory(projectId, userId, filePath);
 
         // Remove any locks on the file
         await Models.fileLocks().deleteMany({
           teamId,
           projectId,
-          filename: path
+          filename: filePath
         });
 
         // Broadcast to all team members
         io.to(socket.currentRoom).emit('file-deleted', {
-          path,
+          path: filePath,
           type: result.type,
           deletedBy: socket.userId,
           username: socket.username,
@@ -432,7 +556,7 @@ function initializeSocketHandlers(io) {
         });
 
         socket.emit('delete-file-success', result);
-        log.debug(`${socket.username} deleted: ${path}`);
+        log.debug(`${socket.username} deleted: ${filePath}`);
       } catch (error) {
         log.error(`Delete file error: ${error.message}`);
         socket.emit('file-error', { 
@@ -449,7 +573,7 @@ function initializeSocketHandlers(io) {
     socket.on('rename-file', async (data) => {
       try {
         const { oldPath, newPath } = data;
-        const { teamId, projectId } = socket;
+        const { teamId, projectId, userId } = socket;
 
         if (!teamId || !projectId) {
           return socket.emit('error', { message: 'Not in a project' });
@@ -471,7 +595,7 @@ function initializeSocketHandlers(io) {
           });
         }
 
-        const result = await fileService.renameFileOrDirectory(projectId, oldPath, newPath);
+        const result = await fileService.renameFileOrDirectory(projectId, userId, oldPath, newPath);
 
         // Update any existing locks
         await Models.fileLocks().updateMany(
@@ -611,13 +735,25 @@ function initializeSocketHandlers(io) {
           return socket.emit('error', { message: 'Project not found' });
         }
 
+        // Ensure container is running
+        let containerId = project.container?.containerId;
+        if (project.container?.status !== 'running' || !containerId) {
+          try {
+            const details = await containerService.startContainer(projectId);
+            containerId = details.containerId;
+          } catch (err) {
+            log.error(`Start terminal failed: ${err.message}`);
+            return socket.emit('error', { message: 'Container is not running. Please start the container.' });
+          }
+        }
+
         // Stop existing stream if any
         if (projectStreamProcesses.has(projectId)) {
           projectStreamProcesses.get(projectId).kill();
         }
 
         // Start streaming logs
-        const streamProcess = DockerUtils.streamLogs(project.containerId, (output) => {
+        const streamProcess = DockerUtils.streamLogs(containerId, (output) => {
           io.to(socket.currentRoom).emit('terminal-output', output);
         });
 
@@ -648,7 +784,19 @@ function initializeSocketHandlers(io) {
           return socket.emit('error', { message: 'Project not found' });
         }
 
-        const result = await DockerUtils.execInContainer(project.container?.containerId, command);
+        // Ensure container is running
+        let containerId = project.container?.containerId;
+        if (project.container?.status !== 'running' || !containerId) {
+          try {
+            const details = await containerService.startContainer(projectId);
+            containerId = details.containerId;
+          } catch (err) {
+            log.error(`Execute command start-container failed: ${err.message}`);
+            return socket.emit('error', { message: 'Container is not running. Please start the container.' });
+          }
+        }
+
+        const result = await DockerUtils.execInContainer(containerId, command);
 
         socket.emit('command-result', result);
 

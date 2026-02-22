@@ -18,6 +18,21 @@ class FileService {
   }
 
   /**
+   * Get the correct project directory path
+   * Uses teamId/projectId structure for team projects
+   */
+  getProjectDir(project) {
+    if (project.filesystem?.projectPath) {
+      return project.filesystem.projectPath;
+    }
+    // Use teamId/projectId structure for team projects
+    if (project.teamId) {
+      return path.join(PROJECTS_BASE_PATH, project.teamId, project.projectId);
+    }
+    return path.join(PROJECTS_BASE_PATH, project.projectId);
+  }
+
+  /**
    * Create a new file or directory
    */
   async createFileOrDirectory(projectId, userId, filepath, type, content = '') {
@@ -27,7 +42,7 @@ class FileService {
     }
 
     // Validate and sanitize path
-    const pathValidation = this.validateFilePath(filepath, project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId));
+    const pathValidation = this.validateFilePath(filepath, this.getProjectDir(project));
     if (!pathValidation.valid) {
       throw new Error(pathValidation.error);
     }
@@ -100,7 +115,7 @@ class FileService {
       throw new Error('Project not found');
     }
 
-    const pathValidation = this.validateFilePath(filepath, project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId));
+    const pathValidation = this.validateFilePath(filepath, this.getProjectDir(project));
     if (!pathValidation.valid) {
       throw new Error(pathValidation.error);
     }
@@ -160,7 +175,7 @@ class FileService {
       throw new Error('Project not found');
     }
 
-    const pathValidation = this.validateFilePath(filepath, project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId));
+    const pathValidation = this.validateFilePath(filepath, this.getProjectDir(project));
     if (!pathValidation.valid) {
       throw new Error(pathValidation.error);
     }
@@ -240,7 +255,7 @@ class FileService {
       throw new Error('Project not found');
     }
 
-    const pathValidation = this.validateFilePath(filepath, project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId));
+    const pathValidation = this.validateFilePath(filepath, this.getProjectDir(project));
     if (!pathValidation.valid) {
       throw new Error(pathValidation.error);
     }
@@ -307,7 +322,7 @@ class FileService {
       throw new Error('Project not found');
     }
 
-    const projectDir = project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId);
+    const projectDir = this.getProjectDir(project);
 
     const oldValidation = this.validateFilePath(oldPath, projectDir);
     const newValidation = this.validateFilePath(newPath, projectDir);
@@ -403,7 +418,7 @@ class FileService {
       throw new Error('Project not found');
     }
 
-    const projectDir = project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId);
+    const projectDir = this.getProjectDir(project);
     const startPath = rootPath ? path.join(projectDir, this.sanitizePath(rootPath)) : projectDir;
 
     // Validate path is within project
@@ -631,7 +646,7 @@ class FileService {
     const project = await Models.projects().findOne({ projectId });
     if (!project) return;
 
-    const projectDir = project.filesystem?.projectPath || path.join(PROJECTS_BASE_PATH, projectId);
+    const projectDir = this.getProjectDir(project);
     const fullPath = path.join(projectDir, filepath);
 
     try {
