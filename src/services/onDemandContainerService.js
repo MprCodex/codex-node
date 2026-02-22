@@ -154,9 +154,23 @@ class OnDemandContainerService {
     const imageName = containerConfig.getImage(containerType);
     const config = containerConfig.getConfig(containerType);
     
-    // Generate container name
-    const shortId = uuidv4().substring(0, 8);
-    const containerName = `codex-${projectId.substring(0, 8)}-${containerType}`;
+    // Fetch project to get its name
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) {
+      throw new Error(`Project ${projectId} not found`);
+    }
+    
+    // Sanitize project name for Docker (only alphanumeric, dash, underscore, period)
+    const sanitizedName = project.name
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/gi, '-')
+      .replace(/-+/g, '-')
+      .replace(/^[-._]+|[-._]+$/g, '') // Remove leading/trailing special chars
+      .substring(0, 50); // Docker name limit is 63 chars, leave room for suffix
+    
+    // Generate container name using project name + projectId shard to avoid conflicts
+    const idShard = projectId.replace(/[^a-z0-9]/gi, '').substring(0, 6) || 'proj';
+    const containerName = `codex-${sanitizedName}-${idShard}-${containerType}`;
     
     // Allocate a port
     const hostPort = await portManager.allocatePort();
@@ -226,8 +240,15 @@ class OnDemandContainerService {
     } catch (error) {
       // Release port on failure
       portManager.releasePort(hostPort);
-      log.error(`Failed to create container: ${error.message}`);
-      throw error;
+      const message = error?.message || 'Failed to create container';
+      log.error(`Failed to create container: ${message}`);
+
+      // Surface a clear message for name conflicts
+      if (message.toLowerCase().includes('conflict') || message.toLowerCase().includes('already in use')) {
+        throw new Error('Container name conflict. Please rename the project and try again.');
+      }
+
+      throw new Error(message);
     }
   }
 
@@ -386,7 +407,8 @@ class OnDemandContainerService {
   // ============================================
 
   getProjectPath(projectId, teamId) {
-    const baseDir = process.env.PROJECTS_DIR || './projects';
+    // Resolve to a writable, repo-local default unless overridden
+    const baseDir = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
     return path.join(baseDir, teamId, projectId);
   }
 

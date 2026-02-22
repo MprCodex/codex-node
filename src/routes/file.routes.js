@@ -16,7 +16,7 @@ router.use(authMiddleware);
 // Constants
 // ============================================
 
-const PROJECTS_BASE_PATH = process.env.PROJECTS_BASE_PATH || '/projects';
+const PROJECTS_BASE_PATH = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
 const MAX_FILE_SIZE_BYTES = parseInt(process.env.MAX_FILE_SIZE_BYTES) || 10 * 1024 * 1024; // 10 MB
 const MAX_TREE_DEPTH = parseInt(process.env.MAX_TREE_DEPTH) || 15;
 const IGNORED_DIRS = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', 'venv', '.venv', 'env'];

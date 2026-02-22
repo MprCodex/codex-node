@@ -197,12 +197,12 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
       return res.status(403).json({ error: 'Admin access required to delete project' });
     }
 
-    // Release container back to pool
+    // Remove container completely (not just release to pool)
     try {
-      await containerService.releaseContainer(project.projectId, true);
+      await containerService.releaseContainer(project.projectId, false);
     } catch (containerError) {
-      log.error(`Error releasing container: ${containerError.message}`);
-      // Continue with deletion even if container release fails
+      log.error(`Error removing container: ${containerError.message}`);
+      // Continue with deletion even if container removal fails
     }
 
     await Models.projects().deleteOne({ projectId: project.projectId });

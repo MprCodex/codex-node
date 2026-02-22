@@ -412,6 +412,46 @@ class DockerUtils {
   }
 
   /**
+   * Get container stats (cpu %, mem usage/limit, net/block IO) in human-readable strings
+   */
+  static async getContainerStats(containerId) {
+    return new Promise((resolve, reject) => {
+      const format = '{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}|{{.BlockIO}}';
+      const statsProcess = spawn('docker', [
+        'stats',
+        '--no-stream',
+        '--format', format,
+        containerId
+      ]);
+
+      let stdout = '';
+      let stderr = '';
+
+      statsProcess.stdout.on('data', (data) => {
+        stdout += data.toString();
+      });
+
+      statsProcess.stderr.on('data', (data) => {
+        stderr += data.toString();
+      });
+
+      statsProcess.on('close', (code) => {
+        if (code !== 0) {
+          return reject(new Error(stderr.trim() || `docker stats failed with code ${code}`));
+        }
+
+        const line = stdout.trim();
+        if (!line) {
+          return resolve(null);
+        }
+
+        const [cpu, memory, netIO, blockIO] = line.split('|');
+        resolve({ cpu, memory, netIO, blockIO });
+      });
+    });
+  }
+
+  /**
    * Release a container from a project (prepare for recycling)
    * @param {string} containerId - Container ID
    * @param {string} projectPath - Host path to sync before release

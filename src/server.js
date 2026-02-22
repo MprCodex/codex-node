@@ -9,6 +9,7 @@ const { initializeSocketHandlers } = require('./sockets');
 const { errorHandler, notFoundHandler, requestLogger } = require('./middleware/errorHandler');
 const { Models } = require('./models');
 const { serverLogger: log } = require('./utils/logger');
+const { ensureProjectsDir, resolveProjectsBasePath } = require('./utils/projectPath');
 
 // Import routes
 const authRoutes = require('./routes/auth.routes');
@@ -114,12 +115,18 @@ const startServer = async () => {
     await portManager.initialize();
     log.success('Port manager initialized');
 
+    // Prepare projects directory (runs in parallel with container init)
+    const projectsDirReady = ensureProjectsDir();
+
     // Initialize container system
     // ENABLE_CONTAINER_POOL=true uses the pre-warmed pool (many containers at startup)
     // ENABLE_CONTAINER_POOL=false uses on-demand containers (only images ready, no containers)
     if (process.env.ENABLE_CONTAINER_POOL === 'true') {
       try {
-        await containerPool.initialize();
+        await Promise.all([
+          projectsDirReady,
+          containerPool.initialize()
+        ]);
         log.success('Container pool initialized (pre-warmed mode)');
 
         // Start background jobs for pool management
@@ -130,17 +137,25 @@ const startServer = async () => {
         log.warn('Container pool initialization failed:', containerError);
         log.warn('Falling back to on-demand container mode');
         // Fall back to on-demand mode
-        await onDemandContainerService.initialize();
+        await Promise.all([
+          projectsDirReady,
+          onDemandContainerService.initialize()
+        ]);
         log.success('On-demand container service initialized (fallback)');
       }
     } else {
       // On-demand mode - just ensure images are ready, no running containers
       try {
-        await onDemandContainerService.initialize();
+        await Promise.all([
+          projectsDirReady,
+          onDemandContainerService.initialize()
+        ]);
         log.success('On-demand container service initialized (no pre-created containers)');
       } catch (containerError) {
         log.warn('On-demand container service failed:', containerError);
         log.warn('Container features will be limited. Ensure Docker is running and images are built.');
+        // Still ensure the projects directory exists/writable
+        await projectsDirReady;
       }
     }
 
@@ -157,7 +172,7 @@ const startServer = async () => {
     server.listen(PORT, () => {
       log.success(`Server running on port ${PORT}`);
       log.info(`Environment: ${process.env.NODE_ENV || 'development'}`);
-      log.info(`Projects base path: ${process.env.PROJECTS_BASE_PATH || '/projects'}`);
+      log.info(`Projects base path: ${resolveProjectsBasePath()}`);
     });
   } catch (error) {
     log.error('Failed to start server:', error);

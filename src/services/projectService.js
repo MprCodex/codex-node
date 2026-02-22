@@ -11,7 +11,7 @@ const containerService = require('./containerService');
 const boilerplate = require('../utils/boilerplate');
 const { projectLogger: log } = require('../utils/logger');
 
-const PROJECTS_BASE_PATH = process.env.PROJECTS_BASE_PATH || '/projects';
+const PROJECTS_BASE_PATH = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
 
 class ProjectService {
   /**
@@ -46,7 +46,7 @@ class ProjectService {
     }
 
     const projectId = uuidv4();
-    const projectPath = path.join(PROJECTS_BASE_PATH, projectId);
+    const projectPath = path.join(PROJECTS_BASE_PATH, teamId, projectId);
     let containerInfo = null;
 
     try {

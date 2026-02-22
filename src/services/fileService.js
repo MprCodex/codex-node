@@ -9,7 +9,7 @@ const { v4: uuidv4 } = require('uuid');
 const { Models } = require('../models');
 const { fileLogger: log } = require('../utils/logger');
 
-const PROJECTS_BASE_PATH = process.env.PROJECTS_BASE_PATH || '/projects';
+const PROJECTS_BASE_PATH = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
 const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE_BYTES) || 10 * 1024 * 1024; // 10MB
 
 class FileService {

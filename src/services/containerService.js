@@ -39,104 +39,28 @@ class ContainerService {
    * @returns {Promise<Object>} Container details
    */
   async assignContainer(projectId, projectType, teamId) {
-    // Use on-demand service if pool is disabled
-    if (!isPoolMode()) {
-      log.debug(`Using on-demand container for project ${projectId}`);
-      return getOnDemandService().getOrCreateContainer(projectId, projectType, teamId);
-    }
+    // Always use on-demand containers so names can match project names
+    const details = await getOnDemandService().getOrCreateContainer(projectId, projectType, teamId);
 
-    // Pool mode - original logic follows
-    // Check if project already has a container
-    const existingMapping = await Models.containerMappings().findOne({ projectId });
-    
-    if (existingMapping) {
-      log.debug(`Project ${projectId} already has container ${existingMapping.containerId}`);
-      
-      // Ensure container is running
-      const status = await DockerUtils.getContainerStatus(existingMapping.containerId);
-      
-      if (status === 'paused') {
-        await DockerUtils.unpauseContainer(existingMapping.containerId);
-        await this.updateContainerStatus(existingMapping.containerId, 'active');
-      } else if (status === 'exited' || status === 'stopped') {
-        await DockerUtils.startContainer(existingMapping.containerId);
-        await this.updateContainerStatus(existingMapping.containerId, 'active');
-      }
-      
-      return this.getContainerDetails(existingMapping.containerId);
-    }
-
-    // Get container type from project type
-    const containerType = containerConfig.getContainerType(projectType);
-    
-    // Get available container from pool
-    const poolContainer = await containerPool.getAvailableContainer(containerType);
-    
-    if (!poolContainer) {
-      throw new Error(`No containers available for type: ${containerType}`);
-    }
-
-    // Get project directory path
-    const projectPath = this.getProjectPath(projectId, teamId);
-    
-    // Ensure project directory exists
-    await fs.mkdir(projectPath, { recursive: true });
-
-    // Assign container to project (mount/copy files)
-    await DockerUtils.assignContainerToProject(poolContainer.containerId, projectPath);
-
-    // Create container mapping
-    const mapping = {
-      containerId: poolContainer.containerId,
-      containerName: poolContainer.containerName,
-      type: containerType,
-      projectId,
-      teamId,
-      status: 'active',
-      hostPort: poolContainer.hostPort,
-      internalPorts: poolContainer.internalPorts,
-      createdAt: poolContainer.createdAt,
-      assignedAt: new Date(),
-      lastActivity: new Date(),
-      usageStats: {
-        totalUptime: 0,
-        projectsServed: 1,
-        lastRecycled: null
-      }
-    };
-
-    await Models.containerMappings().insertOne(mapping);
-
-    // Update project with container info
+    // Persist container info to project document for consistency
     await Models.projects().updateOne(
       { projectId },
       {
         $set: {
-          container: {
-            containerId: poolContainer.containerId,
-            containerName: poolContainer.containerName,
-            imageName: containerConfig.getImage(containerType),
-            status: 'running',
-            assignedAt: new Date(),
-            lastUsed: new Date(),
-            hostPort: poolContainer.hostPort,
-            internalPort: poolContainer.internalPorts[0],
-            error: null
-          }
+          'container.containerId': details.containerId,
+          'container.containerName': details.containerName,
+          'container.imageName': details.imageName || containerConfig.getImage(containerConfig.getContainerType(projectType)),
+          'container.status': 'running',
+          'container.assignedAt': new Date(),
+          'container.lastUsed': new Date(),
+          'container.hostPort': details.hostPort,
+          'container.internalPort': details.internalPort,
+          'container.error': null
         }
       }
     );
 
-    log.info(`Container ${poolContainer.containerId} assigned to project ${projectId}`);
-    
-    return {
-      containerId: poolContainer.containerId,
-      containerName: poolContainer.containerName,
-      type: containerType,
-      hostPort: poolContainer.hostPort,
-      internalPort: poolContainer.internalPorts[0],
-      status: 'running'
-    };
+    return details;
   }
 
   /**
@@ -148,8 +72,14 @@ class ContainerService {
   async releaseContainer(projectId, keepContainer = true) {
     // Use on-demand service if pool is disabled
     if (!isPoolMode()) {
-      // In on-demand mode, we don't return to pool - we stop/pause
-      return getOnDemandService().stopContainer(projectId, keepContainer);
+      // In on-demand mode:
+      // - If keepContainer=false (project deletion), remove container completely
+      // - If keepContainer=true (temporary pause), just pause the container
+      if (keepContainer) {
+        return getOnDemandService().stopContainer(projectId, true);
+      } else {
+        return getOnDemandService().removeContainer(projectId);
+      }
     }
 
     // Pool mode - original logic follows
@@ -443,7 +373,7 @@ class ContainerService {
    * @returns {string} Project path
    */
   getProjectPath(projectId, teamId) {
-    const baseDir = process.env.PROJECTS_DIR || '/var/codex/projects';
+    const baseDir = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
     return path.join(baseDir, teamId, projectId);
   }
 
