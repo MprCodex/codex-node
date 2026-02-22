@@ -34,17 +34,17 @@ const server = http.createServer(app);
 // Socket.io configuration
 const io = socketIo(server, {
   cors: {
-    origin: process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:5173'],
+    origin: process.env.ALLOWED_ORIGINS === '*' ? '*' : (process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:5173']),
     methods: ['GET', 'POST'],
-    credentials: true
+    credentials: process.env.ALLOWED_ORIGINS !== '*'
   }
 });
 
 // Middleware
 app.use(helmet());
 app.use(cors({
-  origin: process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:5173'],
-  credentials: true
+  origin: process.env.ALLOWED_ORIGINS === '*' ? '*' : (process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:5173']),
+  credentials: process.env.ALLOWED_ORIGINS !== '*'
 }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
