@@ -1,5 +1,7 @@
 const express = require('express');
 const { v4: uuidv4 } = require('uuid');
+const path = require('path');
+const fs = require('fs').promises;
 const { body, validationResult } = require('express-validator');
 const { Models } = require('../models');
 const { authMiddleware } = require('../middleware/auth');
@@ -186,6 +188,7 @@ router.patch('/:projectId', verifyProjectAccess, [
 /**
  * DELETE /api/projects/:projectId
  * Delete a project (requires team admin/owner)
+ * Removes: container, project files on disk, MongoDB documents
  */
 router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
   try {
@@ -197,7 +200,7 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
       return res.status(403).json({ error: 'Admin access required to delete project' });
     }
 
-    // Remove container completely (not just release to pool)
+    // 1. Remove container completely (not just release to pool)
     try {
       await containerService.releaseContainer(project.projectId, false);
     } catch (containerError) {
@@ -205,9 +208,35 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
       // Continue with deletion even if container removal fails
     }
 
+    // 2. Delete project files from disk
+    try {
+      const projectPath = containerService.getProjectPath(project.projectId, project.teamId);
+      await fs.rm(projectPath, { recursive: true, force: true });
+      log.info(`Deleted project files at ${projectPath}`);
+    } catch (fsError) {
+      log.error(`Error deleting project files: ${fsError.message}`);
+      // Continue even if file deletion fails
+    }
+
+    // 3. Delete project-related data from MongoDB
+    try {
+      // Delete file records
+      await Models.getDB().collection('files').deleteMany({ projectId: project.projectId });
+      // Delete command history
+      await Models.getDB().collection('commandHistory').deleteMany({ projectId: project.projectId });
+      // Delete container events
+      await Models.getDB().collection('containerEvents').deleteMany({ projectId: project.projectId });
+      // Delete resource stats
+      await Models.getDB().collection('resourceStats').deleteMany({ projectId: project.projectId });
+    } catch (cleanupError) {
+      log.error(`Error cleaning up project data: ${cleanupError.message}`);
+    }
+
+    // 4. Delete the project document and remove from team
     await Models.projects().deleteOne({ projectId: project.projectId });
     await Models.teams().updateOne({ teamId: team.teamId }, { $pull: { projects: project.projectId } });
 
+    log.info(`Project ${project.projectId} fully deleted by user ${userId}`);
     res.json({ message: 'Project deleted' });
   } catch (error) {
     log.error(`Delete project error: ${error.message}`);
