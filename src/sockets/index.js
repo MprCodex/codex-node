@@ -1,3 +1,4 @@
+const path = require('path');
 const jwt = require('jsonwebtoken');
 const { Models } = require('../models');
 const DockerUtils = require('../utils/docker');
@@ -9,6 +10,28 @@ const activeSessions = new Map(); // socketId -> { userId, teamId, projectId }
 const projectStreamProcesses = new Map(); // projectId -> child_process
 const fileWatchers = new Map(); // projectId -> FSWatcher
 const fileSaveTimers = new Map(); // key: `${projectId}:${filename}` -> timeout
+const DEFAULT_WORKDIR = '/workspace';
+
+// Resolve the next working directory while keeping users inside /workspace
+function resolveWorkingDir(currentDir, targetDir) {
+  const base = DEFAULT_WORKDIR;
+
+  // No target means reset to base, similar to shell "cd".
+  if (!targetDir || targetDir === '~') {
+    return base;
+  }
+
+  const resolved = targetDir.startsWith('/')
+    ? path.posix.normalize(targetDir)
+    : path.posix.normalize(path.posix.join(currentDir || base, targetDir));
+
+  // Prevent escaping the workspace root
+  if (!resolved.startsWith(base)) {
+    return base;
+  }
+
+  return resolved;
+}
 
 // Debounced file save function
 function debouncedFileSave(projectId, teamId, userId, filename, content, delay = 500) {
@@ -771,7 +794,7 @@ function initializeSocketHandlers(io) {
      */
     socket.on('execute-command', async (data) => {
       try {
-        const { command } = data;
+        const rawCommand = (data?.command || '').trim();
         const { projectId } = socket;
 
         if (!projectId) {
@@ -796,9 +819,47 @@ function initializeSocketHandlers(io) {
           }
         }
 
-        const result = await DockerUtils.execInContainer(containerId, command);
+        // Maintain a per-socket working directory so commands like "cd" work
+        const currentCwd = socket.terminalCwd || DEFAULT_WORKDIR;
 
-        socket.emit('command-result', result);
+        // Handle standalone cd commands without spawning a shell
+        const isSimpleCd =
+          /^cd(\s+.*)?$/i.test(rawCommand) &&
+          !rawCommand.includes('&&') &&
+          !rawCommand.includes(';') &&
+          !rawCommand.includes('|');
+
+        if (!rawCommand) {
+          return socket.emit('command-result', {
+            code: 0,
+            stdout: '',
+            stderr: '',
+            cwd: currentCwd
+          });
+        }
+
+        if (isSimpleCd) {
+          const targetDir = rawCommand.replace(/^cd\s*/i, '');
+          const newCwd = resolveWorkingDir(currentCwd, targetDir);
+          socket.terminalCwd = newCwd;
+
+          socket.emit('command-result', {
+            code: 0,
+            stdout: '',
+            stderr: '',
+            cwd: newCwd
+          });
+          socket.emit('terminal-cwd', { cwd: newCwd });
+          return;
+        }
+
+        const result = await DockerUtils.execInContainer(
+          containerId,
+          `cd ${currentCwd} && ${rawCommand}`
+        );
+
+        socket.emit('command-result', { ...result, cwd: currentCwd });
+        socket.emit('terminal-cwd', { cwd: currentCwd });
 
         // Broadcast to team
         io.to(socket.currentRoom).emit('terminal-output', {
