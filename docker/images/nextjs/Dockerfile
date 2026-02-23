@@ -5,7 +5,7 @@
 # ===========================================
 # Stage 1: Install dependencies
 # ===========================================
-FROM node:18-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /build
 
@@ -25,7 +25,7 @@ RUN npm install --omit=dev
 # ===========================================
 # Stage 2: Final image
 # ===========================================
-FROM node:18-alpine
+FROM node:22-alpine
 
 LABEL maintainer="CodeX Team"
 LABEL version="2.0"

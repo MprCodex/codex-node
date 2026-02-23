@@ -5,7 +5,7 @@
 # ===========================================
 # Stage 1: Install global packages
 # ===========================================
-FROM node:18-alpine AS builder
+FROM node:22-alpine AS builder
 
 # Install build dependencies
 RUN apk add --no-cache python3 make g++
@@ -30,7 +30,7 @@ RUN npm install --omit=dev
 # ===========================================
 # Stage 2: Final image
 # ===========================================
-FROM node:18-alpine
+FROM node:22-alpine
 
 LABEL maintainer="CodeX Team"
 LABEL version="2.0"

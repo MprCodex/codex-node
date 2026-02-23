@@ -156,10 +156,10 @@ create_container() {
 
     docker create \
         --name "$name" \
-        --memory="${CONTAINER_MEMORY_LIMIT:-512m}" \
+        --memory="${CONTAINER_MEMORY_LIMIT:-1024m}" \
         --cpus="${CONTAINER_CPU_LIMIT:-0.5}" \
         --memory-swap="${CONTAINER_MEMORY_SWAP:-1g}" \
-        --pids-limit="${CONTAINER_PIDS_LIMIT:-100}" \
+        --pids-limit="${CONTAINER_PIDS_LIMIT:-200}" \
         --network=codex-network \
         --label "codex.pool=true" \
         --label "codex.type=$type" \

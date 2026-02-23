@@ -149,7 +149,7 @@ class DockerUtils {
   }
 
   /**
-   * Execute command in container
+   * Execute command in container (buffered — waits for completion)
    */
   static async execInContainer(containerId, command) {
     return new Promise((resolve, reject) => {
@@ -176,6 +176,41 @@ class DockerUtils {
         resolve({ code, stdout, stderr });
       });
     });
+  }
+
+  /**
+   * Execute command in container with live streaming output
+   * Sends stdout/stderr chunks in real-time via onData callback.
+   * Returns a promise that resolves with the exit code when the process finishes.
+   * @param {string} containerId
+   * @param {string} command - Shell command to run
+   * @param {Function} onData - Called with { type: 'stdout'|'stderr', data: string } for each chunk
+   * @returns {Promise<{code: number, process: ChildProcess}>}
+   */
+  static streamExecInContainer(containerId, command, onData) {
+    const execProcess = spawn('docker', [
+      'exec',
+      containerId,
+      'sh',
+      '-c',
+      command
+    ]);
+
+    execProcess.stdout.on('data', (data) => {
+      onData({ type: 'stdout', data: data.toString() });
+    });
+
+    execProcess.stderr.on('data', (data) => {
+      onData({ type: 'stderr', data: data.toString() });
+    });
+
+    const done = new Promise((resolve) => {
+      execProcess.on('close', (code) => {
+        resolve({ code });
+      });
+    });
+
+    return { process: execProcess, done };
   }
 
   /**
