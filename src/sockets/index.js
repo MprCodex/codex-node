@@ -225,11 +225,59 @@ function initializeSocketHandlers(io) {
      */
     socket.on('open-file', async (data) => {
       try {
-        const { filename, projectId } = data;
-        const { teamId } = socket;
+        const { filename } = data;
+        const { teamId, projectId } = socket;
 
         if (!teamId || !projectId) {
-          return socket.emit('error', { message: 'Not in a project' });
+          log.warn(`open-file: User ${socket.username} not in a project (teamId: ${teamId}, projectId: ${projectId})`);
+          return socket.emit('error', { message: 'Not in a project. Please rejoin.' });
+        }
+
+        if (!filename) {
+          return socket.emit('error', { message: 'Filename is required' });
+        }
+
+        log.debug(`open-file: ${socket.username} trying to open ${filename} in project ${projectId}`);
+
+        // Enforce single active lock per user per project. If this user left a lock
+        // behind on another file (e.g. due to a fast file switch or missed close event),
+        // clean it up now and notify the room so others see the file as unlocked.
+        const staleUserLocks = await Models.fileLocks()
+          .find({
+            teamId,
+            projectId,
+            lockedBy: socket.userId,
+            filename: { $ne: filename }
+          })
+          .toArray();
+
+        if (staleUserLocks.length > 0) {
+          await Models.fileLocks().deleteMany({
+            teamId,
+            projectId,
+            lockedBy: socket.userId,
+            filename: { $ne: filename }
+          });
+
+          // Keep the session's activeFiles in sync
+          await Models.sessions().updateOne(
+            { socketId: socket.id },
+            { $pull: { activeFiles: { $in: staleUserLocks.map((l) => l.filename) } } }
+          );
+
+          // Broadcast unlocks so other users update their UIs
+          if (socket.currentRoom) {
+            for (const lock of staleUserLocks) {
+              io.to(socket.currentRoom).emit('file-closed', {
+                filename: lock.filename,
+                userId: socket.userId
+              });
+            }
+          }
+
+          log.debug(
+            `${socket.username} had ${staleUserLocks.length} stale lock(s) cleared before opening ${filename}`
+          );
         }
 
         // Check if file is already locked
@@ -248,12 +296,41 @@ function initializeSocketHandlers(io) {
             );
             log.debug(`${socket.username} re-opened file: ${filename}`);
           } else {
-            // Locked by another user
-            return socket.emit('file-locked', {
-              filename,
-              lockedBy: existingLock.lockedBy,
-              message: `File is locked by another user`
+            // Check if the lock holder's session is still active
+            const lockHolderSession = await Models.sessions().findOne({
+              socketId: existingLock.socketId
             });
+
+            if (!lockHolderSession) {
+              // Stale lock - the socket is no longer connected
+              log.warn(`Cleaning up stale lock on ${filename} from disconnected socket ${existingLock.socketId}`);
+              await Models.fileLocks().deleteOne({
+                teamId,
+                projectId,
+                filename
+              });
+
+              // Now create lock for the requesting user
+              await Models.fileLocks().insertOne({
+                teamId,
+                projectId,
+                filename,
+                lockedBy: socket.userId,
+                socketId: socket.id,
+                timestamp: new Date()
+              });
+              log.debug(`${socket.username} acquired lock on ${filename} (after stale lock cleanup)`);
+            } else {
+              // Lock is valid - locked by another active user
+              const lockOwner = await Models.users().findOne({ userId: existingLock.lockedBy });
+              log.debug(`${socket.username} blocked from ${filename} - locked by ${lockOwner?.username || existingLock.lockedBy}`);
+              return socket.emit('file-locked', {
+                filename,
+                lockedBy: existingLock.lockedBy,
+                lockedByUsername: lockOwner?.username || 'Unknown user',
+                message: `File is locked by ${lockOwner?.username || 'another user'}`
+              });
+            }
           }
         } else {
           // Create new lock
@@ -265,6 +342,7 @@ function initializeSocketHandlers(io) {
             socketId: socket.id,
             timestamp: new Date()
           });
+          log.debug(`${socket.username} acquired lock on ${filename}`);
         }
 
         // Update session
@@ -299,16 +377,29 @@ function initializeSocketHandlers(io) {
         const { teamId, projectId } = socket;
 
         if (!teamId || !projectId) {
+          log.warn(`close-file: User ${socket.username} not in a project (teamId: ${teamId}, projectId: ${projectId})`);
           return socket.emit('error', { message: 'Not in a project' });
         }
 
-        // Remove lock
-        await Models.fileLocks().deleteOne({
+        if (!filename) {
+          return socket.emit('error', { message: 'Filename is required' });
+        }
+
+        log.debug(`close-file: ${socket.username} closing ${filename} in project ${projectId}`);
+
+        // Remove lock and verify it was deleted
+        const deleteResult = await Models.fileLocks().deleteOne({
           teamId,
           projectId,
           filename,
           lockedBy: socket.userId
         });
+
+        if (deleteResult.deletedCount === 0) {
+          log.warn(`close-file: No lock found to delete for ${filename} by ${socket.username} in project ${projectId}`);
+        } else {
+          log.debug(`close-file: Lock released for ${filename} by ${socket.username}`);
+        }
 
         // Update session
         await Models.sessions().updateOne(
@@ -316,7 +407,7 @@ function initializeSocketHandlers(io) {
           { $pull: { activeFiles: filename } }
         );
 
-        // Broadcast to team
+        // Broadcast to team - always broadcast so other users can update their state
         io.to(socket.currentRoom).emit('file-closed', {
           filename,
           userId: socket.userId
@@ -1063,10 +1154,27 @@ function initializeSocketHandlers(io) {
         if (session) {
           const { teamId, projectId } = session;
 
+          // Find all files locked by this user BEFORE deleting
+          const userLocks = await Models.fileLocks().find({
+            socketId: socket.id
+          }).toArray();
+
           // Remove all locks held by this user
           await Models.fileLocks().deleteMany({
             socketId: socket.id
           });
+
+          // Emit file-closed for each file that was locked
+          // This notifies other users that these files are now available
+          if (socket.currentRoom && userLocks.length > 0) {
+            for (const lock of userLocks) {
+              socket.to(socket.currentRoom).emit('file-closed', {
+                filename: lock.filename,
+                userId: socket.userId
+              });
+            }
+            log.debug(`Released ${userLocks.length} file locks for disconnected user ${socket.username}`);
+          }
 
           // Remove session
           await Models.sessions().deleteOne({ socketId: socket.id });
