@@ -12,6 +12,9 @@ const { registerTerminalHandlers } = require('./terminalHandlers');
 const { registerContainerHandlers } = require('./containerHandlers');
 const { registerVoiceChatHandlers } = require('./voiceChatHandlers');
 
+// AI modules
+const { registerAIHandlers } = require('../ai-modules');
+
 /**
  * Initialize Socket.io handlers
  */
@@ -30,6 +33,7 @@ function initializeSocketHandlers(io) {
     registerTerminalHandlers(io, socket);
     registerContainerHandlers(io, socket);
     registerVoiceChatHandlers(io, socket);
+    registerAIHandlers(io, socket);
   });
 
   log.info('Socket.io handlers initialized');

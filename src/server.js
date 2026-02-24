@@ -18,6 +18,9 @@ const teamRoutes = require('./routes/team.routes');
 const fileRoutes = require('./routes/file.routes');
 const containerRoutes = require('./routes/container.routes');
 
+// AI modules
+const { aiRoutes } = require('./ai-modules');
+
 // Import container components
 const containerPool = require('./utils/containerPool');
 const poolMonitor = require('./jobs/containerPoolMonitor');
@@ -109,6 +112,7 @@ app.use('/api/projects', projectRoutes);
 app.use('/api/teams', teamRoutes);
 app.use('/api/files', fileRoutes);
 app.use('/api/containers', containerRoutes);
+app.use('/api/ai', aiRoutes);
 
 // 404 handler for undefined routes
 app.use(notFoundHandler);
