@@ -6,6 +6,7 @@ const { authMiddleware } = require('../middleware/auth');
 const { verifyProjectAccess } = require('../middleware/teamAuth');
 const { Models } = require('../models');
 const { fileLogger: log } = require('../utils/logger');
+const fileService = require('../services/fileService');
 
 const router = express.Router();
 
@@ -325,42 +326,78 @@ router.delete('/:projectId/delete', verifyProjectAccess, [
       return res.status(400).json({ errors: errors.array() });
     }
 
-    const { project } = req;
-    const { filepath } = req.query;
+    const { project, team, user } = req;
+    const rawFilepath = req.query.filepath;
+    const filepath = Array.isArray(rawFilepath) ? rawFilepath[0] : rawFilepath;
+    const userIdStr = String(user.userId);
 
-    // Validate path
-    const pathResult = validateFilePath(project.projectId, filepath);
+    const projectDir = fileService.getProjectDir(project);
+    const pathResult = fileService.validateFilePath(filepath, projectDir);
     if (!pathResult.valid) {
       return res.status(403).json({ error: pathResult.error });
     }
 
-    // Prevent deleting project root
     if (pathResult.fullPath === pathResult.projectDir) {
       return res.status(403).json({ error: 'Cannot delete project root directory' });
     }
 
-    // Check if it's a directory
     const stats = await fs.stat(pathResult.fullPath);
-    
-    if (stats.isDirectory()) {
-      // Clean up all file locks in this directory
-      await Models.fileLocks().deleteMany({ 
-        projectId: project.projectId, 
-        filename: { $regex: `^${pathResult.safePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` }
-      });
-      await fs.rm(pathResult.fullPath, { recursive: true, force: true });
+    const nodeType = stats.isDirectory() ? 'directory' : 'file';
+
+    const escapedPath = pathResult.safePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const lockQuery = {
+      projectId: project.projectId,
+      lockedBy: { $ne: userIdStr }
+    };
+
+    if (team?.teamId) {
+      lockQuery.teamId = team.teamId;
+    }
+
+    if (nodeType === 'directory') {
+      lockQuery.filename = { $regex: `^${escapedPath}` };
     } else {
-      // Release any file locks for this file
-      await Models.fileLocks().deleteMany({ 
-        projectId: project.projectId, 
-        filename: pathResult.safePath 
+      lockQuery.filename = pathResult.safePath;
+    }
+
+    const conflictingLock = await Models.fileLocks().findOne(lockQuery);
+    if (conflictingLock) {
+      return res.status(423).json({
+        error: nodeType === 'directory'
+          ? 'Folder contains files locked by another user'
+          : 'File is locked by another user'
       });
-      await fs.unlink(pathResult.fullPath);
+    }
+
+    await fileService.deleteFileOrDirectory(project.projectId, user.userId, pathResult.safePath);
+
+    const io = req.app.get('io');
+    if (io && team?.teamId) {
+      const roomName = `${team.teamId}-${project.projectId}`;
+      io.to(roomName).emit('file-deleted', {
+        path: pathResult.safePath,
+        type: nodeType,
+        deletedBy: user.userId,
+        username: user.username,
+        timestamp: new Date()
+      });
+
+      try {
+        const updatedTree = await fileService.getFileTree(project.projectId);
+        io.to(roomName).emit('file-tree', {
+          projectId: project.projectId,
+          tree: updatedTree,
+          timestamp: new Date()
+        });
+      } catch (treeError) {
+        log.warn(`Failed to broadcast updated file tree: ${treeError.message}`);
+      }
     }
 
     res.json({
       message: 'Deleted successfully',
-      filepath: pathResult.safePath
+      filepath: pathResult.safePath,
+      type: nodeType
     });
   } catch (error) {
     handleFileError(error, res, 'delete file');

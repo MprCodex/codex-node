@@ -37,20 +37,41 @@ const app = express();
 const server = http.createServer(app);
 
 // Socket.io configuration
+const DEFAULT_DEV_ORIGINS = [
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173'
+];
+
+const allowAllOrigins = process.env.ALLOWED_ORIGINS === '*';
+const parsedOrigins = !allowAllOrigins && process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map((origin) => origin.trim()).filter(Boolean)
+  : null;
+
+const corsOrigins = allowAllOrigins
+  ? '*'
+  : (parsedOrigins && parsedOrigins.length > 0 ? parsedOrigins : DEFAULT_DEV_ORIGINS);
+const corsOptions = {
+  origin: corsOrigins,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  credentials: !allowAllOrigins
+};
+
 const io = socketIo(server, {
-  cors: {
-    origin: process.env.ALLOWED_ORIGINS === '*' ? '*' : (process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:5173']),
-    methods: ['GET', 'POST'],
-    credentials: process.env.ALLOWED_ORIGINS !== '*'
-  }
+  cors: corsOptions
 });
+
+const allowedOriginsDescription = Array.isArray(corsOrigins) ? corsOrigins.join(', ') : corsOrigins;
+log.info(`Socket/HTTP allowed origins: ${allowedOriginsDescription}`);
+
+// Make Socket.io instance available to route handlers
+app.set('io', io);
 
 // Middleware
 app.use(helmet());
-app.use(cors({
-  origin: process.env.ALLOWED_ORIGINS === '*' ? '*' : (process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:5173']),
-  credentials: process.env.ALLOWED_ORIGINS !== '*'
-}));
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
