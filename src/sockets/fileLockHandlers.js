@@ -182,7 +182,10 @@ function registerFileLockHandlers(io, socket) {
       });
 
       if (deleteResult.deletedCount === 0) {
-        log.warn(`close-file: No lock found to delete for ${filename} by ${socket.username} in project ${projectId}`);
+        // This is expected behavior - the lock may have already been cleaned up
+        // by the open-file handler when the user switched to a different file.
+        // Use debug level since this is not an error condition.
+        log.debug(`close-file: No lock found for ${filename} by ${socket.username} (already released or never acquired)`);
       } else {
         log.debug(`close-file: Lock released for ${filename} by ${socket.username}`);
       }
