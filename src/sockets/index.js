@@ -10,6 +10,7 @@ const { registerFileCrudHandlers } = require('./fileCrudHandlers');
 const { registerCollaborationHandlers } = require('./collaborationHandlers');
 const { registerTerminalHandlers } = require('./terminalHandlers');
 const { registerContainerHandlers } = require('./containerHandlers');
+const { registerVoiceChatHandlers } = require('./voiceChatHandlers');
 
 /**
  * Initialize Socket.io handlers
@@ -28,6 +29,7 @@ function initializeSocketHandlers(io) {
     registerCollaborationHandlers(io, socket);
     registerTerminalHandlers(io, socket);
     registerContainerHandlers(io, socket);
+    registerVoiceChatHandlers(io, socket);
   });
 
   log.info('Socket.io handlers initialized');
