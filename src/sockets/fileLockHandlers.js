@@ -1,6 +1,63 @@
 const { Models } = require('../models');
 const { socketLogger: log } = require('../utils/logger');
-const { debouncedFileSave } = require('./socketState');
+const { debouncedFileSave, activeSessions } = require('./socketState');
+
+async function ensureProjectContext(socket, payloadTeamId, payloadProjectId) {
+  const teamId = socket.teamId || payloadTeamId;
+  const projectId = socket.projectId || payloadProjectId;
+
+  if (!teamId || !projectId) {
+    return null;
+  }
+
+  const team = await Models.teams().findOne({ teamId });
+  const project = await Models.projects().findOne({ projectId });
+
+  if (!team || !project || project.teamId !== teamId) {
+    return null;
+  }
+
+  const isMember = team.members.some((m) => String(m.userId) === String(socket.userId));
+  if (!isMember) {
+    return null;
+  }
+
+  const roomName = `${teamId}-${projectId}`;
+  if (socket.currentRoom && socket.currentRoom !== roomName) {
+    socket.leave(socket.currentRoom);
+  }
+
+  socket.join(roomName);
+  socket.currentRoom = roomName;
+  socket.teamId = teamId;
+  socket.projectId = projectId;
+
+  activeSessions.set(socket.id, {
+    userId: socket.userId,
+    teamId,
+    projectId,
+    connectedAt: new Date()
+  });
+
+  await Models.sessions().updateOne(
+    { socketId: socket.id },
+    {
+      $set: {
+        userId: socket.userId,
+        teamId,
+        projectId,
+        lastActivity: new Date()
+      },
+      $setOnInsert: {
+        activeFiles: [],
+        connectedAt: new Date()
+      }
+    },
+    { upsert: true }
+  );
+
+  return { teamId, projectId };
+}
 
 /**
  * Register file lock related socket handlers
@@ -11,13 +68,15 @@ function registerFileLockHandlers(io, socket) {
    */
   socket.on('open-file', async (data) => {
     try {
-      const { filename } = data;
-      const { teamId, projectId } = socket;
+      const { filename, teamId: payloadTeamId, projectId: payloadProjectId } = data;
+      const context = await ensureProjectContext(socket, payloadTeamId, payloadProjectId);
 
-      if (!teamId || !projectId) {
-        log.warn(`open-file: User ${socket.username} not in a project (teamId: ${teamId}, projectId: ${projectId})`);
-        return socket.emit('error', { message: 'Not in a project. Please rejoin.' });
+      if (!context) {
+        log.warn(`open-file: User ${socket.username} not in a project (teamId: ${socket.teamId || payloadTeamId}, projectId: ${socket.projectId || payloadProjectId})`);
+        return socket.emit('error', { message: 'Not in a project. Join the project and try again.' });
       }
+
+      const { teamId, projectId } = context;
 
       if (!filename) {
         return socket.emit('error', { message: 'Filename is required' });

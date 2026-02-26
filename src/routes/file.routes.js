@@ -6,6 +6,7 @@ const { authMiddleware } = require('../middleware/auth');
 const { verifyProjectAccess } = require('../middleware/teamAuth');
 const { Models } = require('../models');
 const { fileLogger: log } = require('../utils/logger');
+const containerService = require('../services/containerService');
 const fileService = require('../services/fileService');
 
 const router = express.Router();
@@ -22,6 +23,16 @@ const MAX_FILE_SIZE_BYTES = parseInt(process.env.MAX_FILE_SIZE_BYTES) || 10 * 10
 const MAX_TREE_DEPTH = parseInt(process.env.MAX_TREE_DEPTH) || 15;
 const IGNORED_DIRS = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', 'venv', '.venv', 'env'];
 const IGNORED_FILES = ['.DS_Store', 'Thumbs.db'];
+
+// Best-effort sync from container to host so tree/read reflect container changes
+async function syncFromContainer(projectId) {
+  try {
+    await containerService.syncProjectFiles(projectId);
+  } catch (err) {
+    // Ignore if no mapping or sync not needed; log at debug for visibility
+    log.debug(`Sync skip for project ${projectId}: ${err.message}`);
+  }
+}
 
 // ============================================
 // Helper Functions
@@ -114,6 +125,7 @@ function handleFileError(error, res, operation) {
 router.get('/:projectId/tree', verifyProjectAccess, async (req, res) => {
   try {
     const { project } = req;
+    await syncFromContainer(project.projectId);
     const projectDir = path.resolve(PROJECTS_BASE_PATH, project.projectId);
 
     // Verify project directory exists
@@ -146,6 +158,9 @@ router.get('/:projectId/read', verifyProjectAccess, [
 
     const { project } = req;
     const { filepath } = req.query;
+
+    // Ensure host view is current with container edits
+    await syncFromContainer(project.projectId);
 
     // Validate path
     const pathResult = validateFilePath(project.projectId, filepath);

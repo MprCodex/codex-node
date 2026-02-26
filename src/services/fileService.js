@@ -143,7 +143,18 @@ class FileService {
             content,
             size: stats.size,
             updatedAt: new Date()
-          } 
+          },
+          $setOnInsert: {
+            fileId: uuidv4(),
+            name: path.basename(safePath),
+            type: 'file',
+            extension: path.extname(safePath),
+            mimeType: this.getMimeType(path.extname(safePath)),
+            lockedBy: null,
+            lockedAt: null,
+            version: 1,
+            createdAt: new Date()
+          }
         },
         { upsert: true }
       );
@@ -216,6 +227,16 @@ class FileService {
             isLarge: stats.size > MAX_FILE_SIZE,
             lastModifiedBy: userId,
             updatedAt: new Date()
+          },
+          $setOnInsert: {
+            fileId: uuidv4(),
+            name: path.basename(safePath),
+            type: 'file',
+            extension: path.extname(safePath),
+            mimeType: this.getMimeType(path.extname(safePath)),
+            lockedBy: null,
+            lockedAt: null,
+            createdAt: new Date()
           },
           $inc: { version: 1 }
         },
