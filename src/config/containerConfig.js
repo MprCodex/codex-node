@@ -8,14 +8,38 @@ const containerConfig = {
   poolSize: {
     python: parseInt(process.env.POOL_SIZE_PYTHON) || 3,
     nextjs: parseInt(process.env.POOL_SIZE_NEXTJS) || 3,
-    nodejs: parseInt(process.env.POOL_SIZE_NODEJS) || 3
+    nodejs: parseInt(process.env.POOL_SIZE_NODEJS) || 3,
+    c: parseInt(process.env.POOL_SIZE_C) || 2,
+    cpp: parseInt(process.env.POOL_SIZE_CPP) || 2,
+    csharp: parseInt(process.env.POOL_SIZE_CSHARP) || 2,
+    java: parseInt(process.env.POOL_SIZE_JAVA) || 2,
+    react: parseInt(process.env.POOL_SIZE_REACT) || 2,
+    angular: parseInt(process.env.POOL_SIZE_ANGULAR) || 2,
+    go: parseInt(process.env.POOL_SIZE_GO) || 2,
+    ruby: parseInt(process.env.POOL_SIZE_RUBY) || 2,
+    php: parseInt(process.env.POOL_SIZE_PHP) || 2,
+    htmlcss: parseInt(process.env.POOL_SIZE_HTMLCSS) || 2,
+    kotlin: parseInt(process.env.POOL_SIZE_KOTLIN) || 2,
+    django: parseInt(process.env.POOL_SIZE_DJANGO) || 2
   },
 
   // Docker image names for each framework
   images: {
     python: process.env.IMAGE_PYTHON || 'codex-python:latest',
     nextjs: process.env.IMAGE_NEXTJS || 'codex-nextjs:latest',
-    nodejs: process.env.IMAGE_NODEJS || 'codex-nodejs:latest'
+    nodejs: process.env.IMAGE_NODEJS || 'codex-nodejs:latest',
+    c: process.env.IMAGE_C || 'codex-c:latest',
+    cpp: process.env.IMAGE_CPP || 'codex-cpp:latest',
+    csharp: process.env.IMAGE_CSHARP || 'codex-csharp:latest',
+    java: process.env.IMAGE_JAVA || 'codex-java:latest',
+    react: process.env.IMAGE_REACT || 'codex-react:latest',
+    angular: process.env.IMAGE_ANGULAR || 'codex-angular:latest',
+    go: process.env.IMAGE_GO || 'codex-go:latest',
+    ruby: process.env.IMAGE_RUBY || 'codex-ruby:latest',
+    php: process.env.IMAGE_PHP || 'codex-php:latest',
+    htmlcss: process.env.IMAGE_HTMLCSS || 'codex-htmlcss:latest',
+    kotlin: process.env.IMAGE_KOTLIN || 'codex-kotlin:latest',
+    django: process.env.IMAGE_DJANGO || 'codex-django:latest'
   },
 
   // Framework-specific container configurations
@@ -59,6 +83,144 @@ const containerConfig = {
       },
       environment: {
         NODE_ENV: 'development'
+      }
+    },
+    c: {
+      exposedPorts: [],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: null,
+      environment: {}
+    },
+    cpp: {
+      exposedPorts: [],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: null,
+      environment: {}
+    },
+    csharp: {
+      exposedPorts: [5000, 5001],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/health',
+        ports: [5000]
+      },
+      environment: {
+        DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      }
+    },
+    java: {
+      exposedPorts: [8080, 8443],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/health',
+        ports: [8080]
+      },
+      environment: {}
+    },
+    react: {
+      exposedPorts: [3000, 5173],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/',
+        ports: [3000, 5173]
+      },
+      environment: {
+        NODE_ENV: 'development'
+      }
+    },
+    angular: {
+      exposedPorts: [4200],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/',
+        ports: [4200]
+      },
+      environment: {
+        NODE_ENV: 'development',
+        NG_CLI_ANALYTICS: 'false'
+      }
+    },
+    go: {
+      exposedPorts: [8080],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/health',
+        ports: [8080]
+      },
+      environment: {
+        GO111MODULE: 'on'
+      }
+    },
+    ruby: {
+      exposedPorts: [3000, 4567],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/',
+        ports: [3000]
+      },
+      environment: {}
+    },
+    php: {
+      exposedPorts: [8000, 9000],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/',
+        ports: [8000]
+      },
+      environment: {}
+    },
+    htmlcss: {
+      exposedPorts: [3000, 8080],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/',
+        ports: [3000, 8080]
+      },
+      environment: {}
+    },
+    kotlin: {
+      exposedPorts: [8080],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/health',
+        ports: [8080]
+      },
+      environment: {}
+    },
+    django: {
+      exposedPorts: [8000],
+      workDir: '/workspace',
+      shell: '/bin/bash',
+      defaultCommand: 'bash',
+      healthCheck: {
+        endpoint: '/health',
+        ports: [8000]
+      },
+      environment: {
+        PYTHONUNBUFFERED: '1',
+        PYTHONDONTWRITEBYTECODE: '1'
       }
     }
   },
@@ -111,7 +273,7 @@ const containerConfig = {
     memory: process.env.CONTAINER_MEMORY_LIMIT || '1024m',
     
     // CPU limit (number of cores)
-    cpus: process.env.CONTAINER_CPU_LIMIT || '0.5',
+    cpus: process.env.CONTAINER_CPU_LIMIT || '1',
     
     // Disk quota (if supported)
     diskQuota: process.env.CONTAINER_DISK_QUOTA || '2g'
@@ -126,18 +288,35 @@ const containerConfig = {
     enableICC: true
   },
 
-  // Supported project types (aliases for backwards compatibility)
-  supportedTypes: ['python', 'nextjs', 'nodejs'],
+  // Supported project types
+  supportedTypes: [
+    'python', 'nextjs', 'nodejs',
+    'c', 'cpp', 'csharp', 'java',
+    'react', 'angular', 'go', 'ruby',
+    'php', 'htmlcss', 'kotlin', 'django'
+  ],
   
-  // Type aliases for mapping old types to new container types
+  // Type aliases for mapping project types to container types
   typeAliases: {
     'flask': 'python',
     'fastapi': 'python',
-    'django': 'python',
-    'react': 'nextjs',
+    'c++': 'cpp',
+    'cplusplus': 'cpp',
+    'c#': 'csharp',
+    'dotnet': 'csharp',
+    '.net': 'csharp',
+    'golang': 'go',
+    'html': 'htmlcss',
+    'css': 'htmlcss',
+    'static': 'htmlcss',
     'vue': 'nodejs',
     'express': 'nodejs',
-    'nest': 'nodejs'
+    'nest': 'nodejs',
+    'rails': 'ruby',
+    'laravel': 'php',
+    'symfony': 'php',
+    'spring': 'java',
+    'springboot': 'java'
   },
 
   /**
