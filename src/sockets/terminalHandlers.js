@@ -1,6 +1,7 @@
 const { Models } = require('../models');
 const DockerUtils = require('../utils/docker');
 const containerService = require('../services/containerService');
+const fileService = require('../services/fileService');
 const { socketLogger: log } = require('../utils/logger');
 const { projectStreamProcesses, DEFAULT_WORKDIR, resolveWorkingDir } = require('./socketState');
 
@@ -181,9 +182,48 @@ function registerTerminalHandlers(io, socket) {
       });
       socket.emit('terminal-cwd', { cwd: currentCwd });
 
+      // Sync any filesystem changes from container back to host and refresh file tree
+      // This runs asynchronously so it doesn't delay the command response
+      (async () => {
+        try {
+          const diff = await DockerUtils.getContainerDiff(containerId);
+          const hasWorkspaceChanges = diff.some(({ path }) => path.startsWith('/workspace'));
+          if (hasWorkspaceChanges) {
+            const proj = await Models.projects().findOne({ projectId });
+            if (proj) {
+              const projectDir = fileService.getProjectDir(proj);
+              await DockerUtils.syncContainerToHost(containerId, projectDir);
+              const tree = await fileService.getFileTree(projectId);
+              io.to(socket.currentRoom).emit('file-tree', { projectId, tree, timestamp: new Date() });
+              log.debug(`File tree refreshed after terminal command for project ${projectId}`);
+            }
+          }
+        } catch (err) {
+          log.warn(`Post-command file tree sync failed: ${err.message}`);
+        }
+      })();
+
     } catch (error) {
       log.error(`Execute command error: ${error.message}`);
       socket.emit('error', { message: 'Failed to execute command' });
+    }
+  });
+
+  /**
+   * Handle stdin input — write to the running process's stdin
+   * Allows interactive prompts (e.g. git username/password, y/n confirmations)
+   */
+  socket.on('terminal-stdin', (data) => {
+    const input = data?.input;
+    if (typeof input !== 'string') return;
+
+    const proc = activeProcesses.get(socket.id);
+    if (proc && proc.stdin && !proc.stdin.destroyed) {
+      try {
+        proc.stdin.write(input);
+      } catch (err) {
+        log.error(`terminal-stdin write error: ${err.message}`);
+      }
     }
   });
 

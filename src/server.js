@@ -28,39 +28,73 @@ const idleCheck = require('./jobs/containerIdleCheck');
 const resourceMonitor = require('./jobs/resourceMonitor');
 const onDemandContainerService = require('./services/onDemandContainerService');
 const containerService = require('./services/containerService');
+const DockerUtils = require('./utils/docker');
 
 // Import new services
 const portManager = require('./utils/portManager');
 const terminalService = require('./services/terminalService');
+const containerConfig = require('./config/containerConfig');
+
+const {
+  NODE_ENV,
+  PORT: PORT_ENV,
+  ENABLE_REQUEST_LOGGING,
+  ENABLE_CONTAINER_POOL,
+  DISABLE_CONTAINER_POOL,
+  CORS_ALLOW_ALL,
+  CORS_ALLOWED_ORIGINS,
+  REQUEST_BODY_LIMIT
+} = process.env;
 
 // Flag: enable pool only if explicitly set and not disabled
-const USE_CONTAINER_POOL = process.env.ENABLE_CONTAINER_POOL === 'true' && process.env.DISABLE_CONTAINER_POOL !== 'true';
+const USE_CONTAINER_POOL = ENABLE_CONTAINER_POOL === 'true' && DISABLE_CONTAINER_POOL !== 'true';
+const JSON_BODY_LIMIT = REQUEST_BODY_LIMIT || '10mb';
+const ALLOW_ALL_ORIGINS = CORS_ALLOW_ALL !== 'false';
+const ALLOWED_ORIGINS = (CORS_ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
 
 const app = express();
 const server = http.createServer(app);
 
-// Socket.io configuration
+// Trust proxy so secure cookies work correctly behind ngrok/other proxies
+app.set('trust proxy', 1);
+
 const DEFAULT_DEV_ORIGINS = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
   'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'https://ec73-2409-40c2-1166-c126-e315-6071-b6e2-335d.ngrok-free.app'
+  'http://127.0.0.1:5173'
 ];
 
-// Enforce permissive CORS: reflect request Origin and allow credentials.
-// This effectively allows all origins and removes restrictive policy rules.
-const corsOptions = {
-  origin: true,
-  //methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  methods: '*',
-  allowedHeaders: '*',
-  credentials: true
+const buildCorsOptions = () => {
+  const allowlist = ALLOWED_ORIGINS.length ? ALLOWED_ORIGINS : DEFAULT_DEV_ORIGINS;
+  const allowAll = ALLOW_ALL_ORIGINS || allowlist.includes('*');
+
+  const origin = allowAll
+    ? true
+    : (reqOrigin, callback) => {
+        if (!reqOrigin) return callback(null, true);
+        const isAllowed = allowlist.includes(reqOrigin);
+        return callback(null, isAllowed);
+      };
+
+  return {
+    origin,
+    methods: '*',
+    allowedHeaders: '*',
+    credentials: true
+  };
 };
+
+const corsOptions = buildCorsOptions();
 
 const io = socketIo(server, { cors: corsOptions });
 
-log.info('Socket/HTTP allowed origins: * (all origins allowed)');
+log.info(
+  `Socket/HTTP allowed origins: ${ALLOW_ALL_ORIGINS ? '*' : ALLOWED_ORIGINS.length ? ALLOWED_ORIGINS.join(', ') : DEFAULT_DEV_ORIGINS.join(', ')}`
+);
 
 // Make Socket.io instance available to route handlers
 app.set('io', io);
@@ -69,11 +103,11 @@ app.set('io', io);
 app.use(helmet());
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(express.json({ limit: JSON_BODY_LIMIT }));
+app.use(express.urlencoded({ extended: true, limit: JSON_BODY_LIMIT }));
 
 // Request logging middleware (only in development or if enabled)
-if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_REQUEST_LOGGING === 'true') {
+if (NODE_ENV !== 'production' || ENABLE_REQUEST_LOGGING === 'true') {
   app.use(requestLogger);
 }
 
@@ -118,7 +152,18 @@ app.use(errorHandler);
 initializeSocketHandlers(io);
 
 // Start server
-const PORT = process.env.PORT || 3000;
+const PORT = PORT_ENV || 3000;
+
+const listen = () =>
+  new Promise((resolve, reject) => {
+    server.listen(PORT, () => {
+      log.success(`Server running on port ${PORT}`);
+      log.info(`Environment: ${NODE_ENV || 'development'}`);
+      log.info(`Projects base path: ${resolveProjectsBasePath()}`);
+      resolve();
+    });
+    server.on('error', reject);
+  });
 
 const startServer = async () => {
   try {
@@ -192,11 +237,7 @@ const startServer = async () => {
     log.success('Service indexes initialized');
 
     // Start listening
-    server.listen(PORT, () => {
-      log.success(`Server running on port ${PORT}`);
-      log.info(`Environment: ${process.env.NODE_ENV || 'development'}`);
-      log.info(`Projects base path: ${resolveProjectsBasePath()}`);
-    });
+    await listen();
   } catch (error) {
     log.error('Failed to start server:', error);
     process.exit(1);
@@ -204,7 +245,13 @@ const startServer = async () => {
 };
 
 // Graceful shutdown
+let shuttingDown = false;
 const gracefulShutdown = async (signal) => {
+  if (shuttingDown) {
+    log.info(`Shutdown already in progress (${signal})`);
+    return;
+  }
+  shuttingDown = true;
   log.info(`${signal} received. Shutting down gracefully...`);
   
   // Stop background jobs
@@ -234,6 +281,27 @@ const gracefulShutdown = async (signal) => {
     log.success('All project containers stopped');
   } catch (err) {
     log.error('Error stopping containers during shutdown:', err);
+  }
+
+  // Fallback: force-stop any containers still running with the project prefix
+  try {
+    const prefix = containerConfig.naming.projectPrefix;
+    const projectContainers = await DockerUtils.listContainers(`${prefix}-`);
+    if (projectContainers.length) {
+      log.info(`Force stopping ${projectContainers.length} project containers...`);
+      for (const c of projectContainers) {
+        const id = c.ID || c.Id || c.IdHash || c.ContainerID || c.ContainerId;
+        if (!id) continue;
+        try {
+          await DockerUtils.removeContainer(id, true);
+          log.info(`Removed project container ${id}`);
+        } catch (err) {
+          log.error(`Failed to remove project container ${id}: ${err.message}`);
+        }
+      }
+    }
+  } catch (err) {
+    log.error('Error force stopping project containers:', err);
   }
   
   // Close server

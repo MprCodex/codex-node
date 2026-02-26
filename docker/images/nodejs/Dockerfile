@@ -48,7 +48,8 @@ RUN apk add --no-cache \
     vim \
     nano \
     curl \
-    bash
+    bash \
+    util-linux
 
 # Copy global packages from builder
 COPY --from=builder /usr/local/lib/node_modules /usr/local/lib/node_modules

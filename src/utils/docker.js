@@ -179,25 +179,38 @@ class DockerUtils {
   }
 
   /**
-   * Execute command in container with live streaming output
-   * Sends stdout/stderr chunks in real-time via onData callback.
-   * Returns a promise that resolves with the exit code when the process finishes.
+   * Execute command in container with live streaming output.
+   * Runs the command inside `script -qfec` WITHIN the container so that
+   * a real pseudo-TTY is allocated where the process runs. This is required
+   * for interactive programs (git credential prompts, y/n, etc.) that read
+   * from /dev/tty rather than stdin.
    * @param {string} containerId
    * @param {string} command - Shell command to run
    * @param {Function} onData - Called with { type: 'stdout'|'stderr', data: string } for each chunk
-   * @returns {Promise<{code: number, process: ChildProcess}>}
+   * @returns {{ process: ChildProcess, done: Promise<{code: number}> }}
    */
   static streamExecInContainer(containerId, command, onData) {
+    // `docker exec -i` keeps stdin open so we can pipe input.
+    // `script -qfec <cmd> /dev/null` inside the container allocates a real
+    // PTY so programs that read /dev/tty (like git) work correctly.
+    //   -q  quiet (suppress "Script started/done" banners)
+    //   -f  flush after each write (real-time streaming)
+    //   -e  return the child's exit code
+    //   -c  run the following command string
     const execProcess = spawn('docker', [
-      'exec',
+      'exec', '-i',
       containerId,
-      'sh',
-      '-c',
-      command
+      'script', '-qfec',
+      command,
+      '/dev/null'
     ]);
 
     execProcess.stdout.on('data', (data) => {
-      onData({ type: 'stdout', data: data.toString() });
+      // PTY converts \n → \r\n; normalize back for the web terminal
+      const text = data.toString().replace(/\r\n/g, '\n');
+      if (text) {
+        onData({ type: 'stdout', data: text });
+      }
     });
 
     execProcess.stderr.on('data', (data) => {
@@ -379,26 +392,47 @@ class DockerUtils {
    * @returns {Promise<void>}
    */
   static async syncContainerToHost(containerId, projectPath) {
-    return new Promise(async (resolve, reject) => {
-      try {
-        const copyProcess = spawnSync('docker', [
-          'cp',
-          `${containerId}:/workspace/.`,
-          projectPath
-        ]);
+    return new Promise((resolve, reject) => {
+      const copyProcess = spawn('docker', [
+        'cp',
+        `${containerId}:/workspace/.`,
+        projectPath
+      ]);
 
-        if (copyProcess.status !== 0) {
-          const stderr = copyProcess.stderr?.toString();
-          if (stderr && !stderr.includes('No such container')) {
-            log.warn(`Sync from container warning: ${stderr}`);
-          }
+      let stderr = '';
+      copyProcess.stderr.on('data', (data) => { stderr += data.toString(); });
+
+      copyProcess.on('close', (code) => {
+        if (code !== 0 && stderr && !stderr.includes('No such container')) {
+          log.warn(`Sync from container warning: ${stderr}`);
         }
-
         log.debug(`Container ${containerId} synced to ${projectPath}`);
         resolve();
-      } catch (error) {
+      });
+
+      copyProcess.on('error', (error) => {
         reject(new Error(`Failed to sync container to host: ${error.message}`));
+      });
+    });
+  }
+
+  /**
+   * Get list of filesystem changes in a container since it started
+   * @param {string} containerId - Container ID
+   * @returns {Promise<Array<{action: string, path: string}>>} Array of changes (A=added, C=changed, D=deleted)
+   */
+  static async getContainerDiff(containerId) {
+    return new Promise((resolve) => {
+      const result = spawnSync('docker', ['diff', containerId]);
+      if (result.status !== 0 || !result.stdout) {
+        resolve([]);
+        return;
       }
+      const lines = result.stdout.toString().trim().split('\n').filter(Boolean);
+      resolve(lines.map(line => ({
+        action: line[0],       // 'A', 'C', or 'D'
+        path: line.slice(2).trim()  // e.g. '/workspace/newfolder'
+      })));
     });
   }
 
