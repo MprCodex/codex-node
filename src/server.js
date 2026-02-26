@@ -44,29 +44,23 @@ const DEFAULT_DEV_ORIGINS = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
   'http://localhost:5173',
-  'http://127.0.0.1:5173'
+  'http://127.0.0.1:5173',
+  'https://ec73-2409-40c2-1166-c126-e315-6071-b6e2-335d.ngrok-free.app'
 ];
 
-const allowAllOrigins = process.env.ALLOWED_ORIGINS === '*';
-const parsedOrigins = !allowAllOrigins && process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(',').map((origin) => origin.trim()).filter(Boolean)
-  : null;
-
-const corsOrigins = allowAllOrigins
-  ? '*'
-  : (parsedOrigins && parsedOrigins.length > 0 ? parsedOrigins : DEFAULT_DEV_ORIGINS);
+// Enforce permissive CORS: reflect request Origin and allow credentials.
+// This effectively allows all origins and removes restrictive policy rules.
 const corsOptions = {
-  origin: corsOrigins,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  credentials: !allowAllOrigins
+  origin: true,
+  //methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  methods: '*',
+  allowedHeaders: '*',
+  credentials: true
 };
 
-const io = socketIo(server, {
-  cors: corsOptions
-});
+const io = socketIo(server, { cors: corsOptions });
 
-const allowedOriginsDescription = Array.isArray(corsOrigins) ? corsOrigins.join(', ') : corsOrigins;
-log.info(`Socket/HTTP allowed origins: ${allowedOriginsDescription}`);
+log.info('Socket/HTTP allowed origins: * (all origins allowed)');
 
 // Make Socket.io instance available to route handlers
 app.set('io', io);
