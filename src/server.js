@@ -28,10 +28,12 @@ const idleCheck = require('./jobs/containerIdleCheck');
 const resourceMonitor = require('./jobs/resourceMonitor');
 const onDemandContainerService = require('./services/onDemandContainerService');
 const containerService = require('./services/containerService');
+const DockerUtils = require('./utils/docker');
 
 // Import new services
 const portManager = require('./utils/portManager');
 const terminalService = require('./services/terminalService');
+const containerConfig = require('./config/containerConfig');
 
 // Flag: enable pool only if explicitly set and not disabled
 const USE_CONTAINER_POOL = process.env.ENABLE_CONTAINER_POOL === 'true' && process.env.DISABLE_CONTAINER_POOL !== 'true';
@@ -39,13 +41,16 @@ const USE_CONTAINER_POOL = process.env.ENABLE_CONTAINER_POOL === 'true' && proce
 const app = express();
 const server = http.createServer(app);
 
+// Trust proxy so secure cookies work correctly behind ngrok/other proxies
+app.set('trust proxy', 1);
+
 // Socket.io configuration
 const DEFAULT_DEV_ORIGINS = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
-  'https://ec73-2409-40c2-1166-c126-e315-6071-b6e2-335d.ngrok-free.app'
+  'https://7610-2409-4081-2c37-3126-a4e4-e96b-9d4-865d.ngrok-free.app'
 ];
 
 // Enforce permissive CORS: reflect request Origin and allow credentials.
@@ -234,6 +239,27 @@ const gracefulShutdown = async (signal) => {
     log.success('All project containers stopped');
   } catch (err) {
     log.error('Error stopping containers during shutdown:', err);
+  }
+
+  // Fallback: force-stop any containers still running with the project prefix
+  try {
+    const prefix = containerConfig.naming.projectPrefix;
+    const projectContainers = await DockerUtils.listContainers(`${prefix}-`);
+    if (projectContainers.length) {
+      log.info(`Force stopping ${projectContainers.length} project containers...`);
+      for (const c of projectContainers) {
+        const id = c.ID || c.Id || c.IdHash || c.ContainerID || c.ContainerId;
+        if (!id) continue;
+        try {
+          await DockerUtils.removeContainer(id, true);
+          log.info(`Removed project container ${id}`);
+        } catch (err) {
+          log.error(`Failed to remove project container ${id}: ${err.message}`);
+        }
+      }
+    }
+  } catch (err) {
+    log.error('Error force stopping project containers:', err);
   }
   
   // Close server
