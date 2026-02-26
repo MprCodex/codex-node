@@ -13,6 +13,33 @@ const router = express.Router();
 router.use(authMiddleware);
 
 /**
+ * Hydrate team members with username and email from the users collection.
+ * The DB only stores userId, role, joinedAt — this adds the display fields.
+ */
+async function hydrateTeamMembers(team) {
+  if (!team || !team.members || team.members.length === 0) return team;
+
+  const userIds = team.members.map((m) => m.userId);
+  const users = await Models.users()
+    .find({ userId: { $in: userIds } })
+    .project({ userId: 1, username: 1, email: 1 })
+    .toArray();
+
+  const userMap = new Map(users.map((u) => [u.userId, u]));
+
+  team.members = team.members.map((m) => {
+    const user = userMap.get(m.userId);
+    return {
+      ...m,
+      username: user?.username ?? null,
+      email: user?.email ?? null,
+    };
+  });
+
+  return team;
+}
+
+/**
  * POST /api/teams
  * Create a new team
  */
@@ -46,6 +73,9 @@ router.post('/', [
 
     await Models.teams().insertOne(team);
 
+    // Hydrate owner's username/email before responding
+    await hydrateTeamMembers(team);
+
     res.status(201).json({
       message: 'Team created successfully',
       team
@@ -68,6 +98,9 @@ router.get('/', async (req, res) => {
       'members.userId': userId
     }).toArray();
 
+    // Hydrate all teams' members with username/email
+    await Promise.all(teams.map(hydrateTeamMembers));
+
     res.json({ teams });
   } catch (error) {
     log.error(`Get teams error: ${error.message}`);
@@ -81,6 +114,7 @@ router.get('/', async (req, res) => {
  */
 router.get('/:teamId', verifyTeamMember, async (req, res) => {
   try {
+    await hydrateTeamMembers(req.team);
     res.json({ team: req.team });
   } catch (error) {
     log.error(`Get team error: ${error.message}`);
@@ -202,6 +236,7 @@ router.patch('/:teamId', verifyTeamAdmin, [
     );
 
     const updatedTeam = await Models.teams().findOne({ teamId });
+    await hydrateTeamMembers(updatedTeam);
 
     res.json({
       message: 'Team updated successfully',
