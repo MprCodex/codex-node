@@ -233,7 +233,8 @@ const gracefulShutdown = async (signal) => {
     const mappings = await Models.containerMappings().find({}).toArray();
     for (const m of mappings) {
       try {
-        await containerService.stopContainer(m.projectId, false);
+        // Stop containers so they are not running after shutdown (do not delete)
+        await onDemandContainerService.stopContainer(m.projectId, false);
       } catch (err) {
         log.warn(`Failed to stop container ${m.containerId}: ${err.message}`);
       }
@@ -253,10 +254,10 @@ const gracefulShutdown = async (signal) => {
         const id = c.ID || c.Id || c.IdHash || c.ContainerID || c.ContainerId;
         if (!id) continue;
         try {
-          await DockerUtils.removeContainer(id, true);
-          log.info(`Removed project container ${id}`);
+          await DockerUtils.stopContainer(id);
+          log.info(`Stopped project container ${id}`);
         } catch (err) {
-          log.error(`Failed to remove project container ${id}: ${err.message}`);
+          log.error(`Failed to stop project container ${id}: ${err.message}`);
         }
       }
     }
