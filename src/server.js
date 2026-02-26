@@ -231,35 +231,56 @@ const gracefulShutdown = async (signal) => {
   // Stop all project containers (do not remove)
   try {
     const mappings = await Models.containerMappings().find({}).toArray();
-    for (const m of mappings) {
+    log.info(`Found ${mappings.length} container mappings to stop`);
+    
+    // Stop containers in parallel for faster shutdown
+    const stopPromises = mappings.map(async (m) => {
       try {
+        log.info(`Attempting to stop container for project ${m.projectId}`);
         // Stop containers so they are not running after shutdown (do not delete)
+        // pause=false means hard stop without sync (faster shutdown)
         await onDemandContainerService.stopContainer(m.projectId, false);
+        log.info(`Successfully stopped container ${m.containerId}`);
       } catch (err) {
         log.warn(`Failed to stop container ${m.containerId}: ${err.message}`);
       }
-    }
+    });
+    
+    await Promise.all(stopPromises);
     log.success('All project containers stopped');
   } catch (err) {
     log.error('Error stopping containers during shutdown:', err);
   }
 
-  // Fallback: force-stop any containers still running with the project prefix
+  // Fallback: force-stop any containers still running with the codex- prefix
   try {
-    const prefix = containerConfig.naming.projectPrefix;
-    const projectContainers = await DockerUtils.listContainers(`${prefix}-`);
-    if (projectContainers.length) {
-      log.info(`Force stopping ${projectContainers.length} project containers...`);
-      for (const c of projectContainers) {
-        const id = c.ID || c.Id || c.IdHash || c.ContainerID || c.ContainerId;
+    const projectContainers = await DockerUtils.listContainers('codex-');
+    log.info(`Fallback: found ${projectContainers.length} containers with codex- prefix`);
+    if (projectContainers.length > 0) {
+      log.info(`Container states: ${JSON.stringify(projectContainers.map(c => ({ name: c.Names, state: c.State, status: c.Status })))}`);
+    }
+    // docker ps JSON: State field is like "running", "exited"; Status is "Up X minutes"
+    // Filter to only running containers (State=running or Status starts with "Up")
+    const running = projectContainers.filter(c => {
+      const state = (c.State || '').toLowerCase();
+      const status = (c.Status || '').toLowerCase();
+      return state === 'running' || status.startsWith('up');
+    });
+    if (running.length) {
+      log.info(`Force stopping ${running.length} running codex containers...`);
+      for (const c of running) {
+        // docker ps JSON uses ID field (uppercase)
+        const id = c.ID || c.Id || c.Names;
         if (!id) continue;
         try {
           await DockerUtils.stopContainer(id);
-          log.info(`Stopped project container ${id}`);
+          log.info(`Stopped container ${c.Names || id}`);
         } catch (err) {
-          log.error(`Failed to stop project container ${id}: ${err.message}`);
+          log.error(`Failed to stop container ${c.Names || id}: ${err.message}`);
         }
       }
+    } else {
+      log.debug(`No running codex containers to stop (found ${projectContainers.length} total)`);
     }
   } catch (err) {
     log.error('Error force stopping project containers:', err);

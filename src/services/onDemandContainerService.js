@@ -255,9 +255,10 @@ class OnDemandContainerService {
   /**
    * Stop/pause a project's container
    * @param {string} projectId - Project ID
-   * @param {boolean} pause - If true, pause instead of stop
+   * @param {boolean} pause - If true, pause instead of stop (false = hard stop for shutdown)
    */
   async stopContainer(projectId, pause = true) {
+    log.info(`stopContainer called for project ${projectId}, pause=${pause}`);
     const mapping = await Models.containerMappings().findOne({ projectId });
     
     if (!mapping) {
@@ -266,24 +267,35 @@ class OnDemandContainerService {
     }
 
     const status = await DockerUtils.getContainerStatus(mapping.containerId);
+    log.info(`Container ${mapping.containerId} status: ${status}`);
     
-    if (status === 'running') {
-      // Sync files before stopping
-      const project = await Models.projects().findOne({ projectId });
-      if (project) {
-        const projectPath = this.getProjectPath(projectId, project.teamId);
-        await DockerUtils.syncContainerToHost(mapping.containerId, projectPath);
+    // Stop if running or in any active state
+    if (status && status !== 'exited' && status !== 'dead' && status !== 'created') {
+      // Only sync files if pausing (not during hard shutdown)
+      if (pause) {
+        const project = await Models.projects().findOne({ projectId });
+        if (project) {
+          try {
+            const projectPath = this.getProjectPath(projectId, project.teamId);
+            await DockerUtils.syncContainerToHost(mapping.containerId, projectPath);
+          } catch (syncErr) {
+            log.warn(`Sync before stop failed: ${syncErr.message}`);
+          }
+        }
       }
 
-      if (pause) {
+      if (pause && status === 'running') {
         await DockerUtils.pauseContainer(mapping.containerId);
         await this.updateContainerStatus(mapping.containerId, 'paused');
         log.info(`Container ${mapping.containerId} paused for project ${projectId}`);
       } else {
+        log.info(`Stopping container ${mapping.containerId}...`);
         await DockerUtils.stopContainer(mapping.containerId);
         await this.updateContainerStatus(mapping.containerId, 'stopped');
         log.info(`Container ${mapping.containerId} stopped for project ${projectId}`);
       }
+    } else {
+      log.info(`Container ${mapping.containerId} already stopped (status: ${status})`);
     }
   }
 
