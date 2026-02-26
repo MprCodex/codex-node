@@ -8,7 +8,6 @@ const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 const app = require('../../src/server');
 const containerService = require('../../src/services/containerService');
-const containerPool = require('../../src/utils/containerPool');
 const dockerUtils = require('../../src/utils/docker');
 
 // Mock Docker for testing without actual Docker daemon
@@ -132,11 +131,7 @@ describe('Container Integration Tests', () => {
       expect(result).toBeDefined();
     });
 
-    test('should handle pool depletion gracefully', async () => {
-      // Mock pool being empty
-      const poolCollection = mongoose.connection.collection('containerPool');
-      await poolCollection.deleteMany({});
-
+    test('should create a container on-demand when none exist', async () => {
       const Project = mongoose.model('Project');
       const project = await Project.create({
         name: 'Pool Depletion Test',
@@ -144,7 +139,6 @@ describe('Container Integration Tests', () => {
         owner: testUser._id,
       });
 
-      // Should create new container on-demand when pool is empty
       const result = await containerService.assignContainer(project._id, 'nextjs');
 
       expect(result).toBeDefined();
@@ -302,100 +296,6 @@ describe('Container Integration Tests', () => {
       // Container with active users should not be in idle list
       const busyContainer = idleContainers.find(c => c.containerId === 'busy-container-101');
       expect(busyContainer).toBeUndefined();
-    });
-  });
-
-  describe('Container Pool Management', () => {
-    test('should maintain minimum pool size', async () => {
-      const poolCollection = mongoose.connection.collection('containerPool');
-      
-      // Clear pool
-      await poolCollection.deleteMany({});
-
-      // Add some containers
-      const containers = [
-        { containerId: 'pool-1', type: 'nodejs', status: 'ready', createdAt: new Date() },
-        { containerId: 'pool-2', type: 'python', status: 'ready', createdAt: new Date() },
-      ];
-
-      await poolCollection.insertMany(containers);
-
-      // Check pool sizes
-      const nodejsCount = await poolCollection.countDocuments({ type: 'nodejs', status: 'ready' });
-      const pythonCount = await poolCollection.countDocuments({ type: 'python', status: 'ready' });
-
-      expect(nodejsCount).toBe(1);
-      expect(pythonCount).toBe(1);
-    });
-
-    test('should remove unhealthy containers from pool', async () => {
-      const poolCollection = mongoose.connection.collection('containerPool');
-
-      // Add unhealthy container
-      await poolCollection.insertOne({
-        containerId: 'unhealthy-container',
-        type: 'nodejs',
-        status: 'ready',
-        createdAt: new Date(),
-      });
-
-      // Mock health check failure
-      dockerUtils.checkContainerHealth.mockResolvedValue({ healthy: false });
-
-      // Check health
-      const result = await dockerUtils.checkContainerHealth('unhealthy-container');
-      expect(result.healthy).toBe(false);
-
-      // Remove unhealthy container
-      if (!result.healthy) {
-        await poolCollection.deleteOne({ containerId: 'unhealthy-container' });
-        await dockerUtils.removeContainer('unhealthy-container');
-      }
-
-      // Verify removed
-      const container = await poolCollection.findOne({ containerId: 'unhealthy-container' });
-      expect(container).toBeNull();
-      expect(dockerUtils.removeContainer).toHaveBeenCalledWith('unhealthy-container');
-    });
-
-    test('should refill pool when below threshold', async () => {
-      const poolCollection = mongoose.connection.collection('containerPool');
-      const minPoolSize = 3;
-
-      // Clear and add only 1 container
-      await poolCollection.deleteMany({ type: 'nodejs' });
-      await poolCollection.insertOne({
-        containerId: 'single-pool-container',
-        type: 'nodejs',
-        status: 'ready',
-        createdAt: new Date(),
-      });
-
-      // Check current count
-      const currentCount = await poolCollection.countDocuments({ type: 'nodejs', status: 'ready' });
-      
-      // Calculate refill needed
-      const refillCount = minPoolSize - currentCount;
-      expect(refillCount).toBe(2);
-
-      // Simulate refill
-      for (let i = 0; i < refillCount; i++) {
-        dockerUtils.createContainer.mockResolvedValueOnce({
-          id: `refill-container-${i}`,
-          containerId: `refill-container-${i}`,
-        });
-
-        await poolCollection.insertOne({
-          containerId: `refill-container-${i}`,
-          type: 'nodejs',
-          status: 'ready',
-          createdAt: new Date(),
-        });
-      }
-
-      // Verify pool size
-      const newCount = await poolCollection.countDocuments({ type: 'nodejs', status: 'ready' });
-      expect(newCount).toBe(minPoolSize);
     });
   });
 
@@ -572,7 +472,7 @@ const createTestProject = async (framework = 'nodejs') => {
 };
 
 const cleanupTestData = async () => {
-  const collections = ['projects', 'containerMappings', 'containerPool'];
+  const collections = ['projects', 'containerMappings'];
   for (const name of collections) {
     const collection = mongoose.connection.collection(name);
     await collection.deleteMany({});

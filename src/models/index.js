@@ -42,11 +42,6 @@ class Models {
     return getDB().collection('containerMappings');
   }
 
-  // Container pool collection - tracks pooled containers
-  static containerPool() {
-    return getDB().collection('containerPool');
-  }
-
   // Project files collection - tracks files in projects for quick access
   static projectFiles() {
     return getDB().collection('projectFiles');
@@ -72,13 +67,6 @@ class Models {
       { key: { status: 1 } },
       { key: { type: 1, status: 1 } },
       { key: { lastActivity: 1 }, expireAfterSeconds: 86400 * 7 } // TTL: 7 days of inactivity
-    ]);
-
-    // Container pool indexes
-    await db.collection('containerPool').createIndexes([
-      { key: { containerId: 1 }, unique: true },
-      { key: { type: 1, status: 1 } },
-      { key: { status: 1 } }
     ]);
 
     // Project files indexes
@@ -209,19 +197,6 @@ const schemas = {
       projectsServed: 'Number',
       lastRecycled: 'Date'
     }
-  },
-
-  // NEW: Container pool schema for pre-started containers
-  containerPool: {
-    containerId: 'String (unique)',
-    containerName: 'String',
-    type: 'String (python|nextjs|nodejs)',
-    status: 'String (ready|starting|unhealthy)',
-    hostPort: 'Number',
-    internalPorts: ['Number'],
-    createdAt: 'Date',
-    lastHealthCheck: 'Date',
-    healthCheckFailures: 'Number'
   },
 
   fileLock: {

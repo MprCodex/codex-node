@@ -5,7 +5,6 @@
 
 const express = require('express');
 const { authMiddleware } = require('../middleware/auth');
-const containerPool = require('../utils/containerPool');
 const containerService = require('../services/containerService');
 const containerConfig = require('../config/containerConfig');
 const DockerUtils = require('../utils/docker');
@@ -36,102 +35,6 @@ const adminMiddleware = async (req, res, next) => {
 
 // Apply admin middleware to all routes
 router.use(adminMiddleware);
-
-// ============================================
-// POOL MANAGEMENT ENDPOINTS
-// ============================================
-
-/**
- * GET /api/containers/pool
- * View pool status and statistics
- */
-router.get('/pool', async (req, res) => {
-  try {
-    const stats = await containerPool.getPoolStats();
-    const poolContainers = await containerPool.getPoolStatus();
-    
-    res.json({
-      stats,
-      containers: poolContainers,
-      config: {
-        poolSizes: containerConfig.poolSize,
-        supportedTypes: containerConfig.supportedTypes
-      }
-    });
-  } catch (error) {
-    log.error(`Get pool status error: ${error.message}`);
-    res.status(500).json({ error: 'Failed to get pool status' });
-  }
-});
-
-/**
- * POST /api/containers/pool/refill
- * Manually refill the container pool
- */
-router.post('/pool/refill', async (req, res) => {
-  try {
-    const { type } = req.body;
-    
-    if (type) {
-      // Refill specific type
-      if (!containerConfig.supportedTypes.includes(type)) {
-        return res.status(400).json({ error: `Invalid type: ${type}` });
-      }
-      await containerPool.refillPool(type);
-    } else {
-      // Refill all types
-      for (const t of containerConfig.supportedTypes) {
-        await containerPool.refillPool(t);
-      }
-    }
-    
-    const stats = await containerPool.getPoolStats();
-    res.json({ message: 'Pool refilled', stats });
-  } catch (error) {
-    log.error(`Refill pool error: ${error.message}`);
-    res.status(500).json({ error: 'Failed to refill pool' });
-  }
-});
-
-/**
- * POST /api/containers/pool/initialize
- * Initialize or reinitialize the container pool
- */
-router.post('/pool/initialize', async (req, res) => {
-  try {
-    await containerPool.initialize();
-    const stats = await containerPool.getPoolStats();
-    
-    res.json({ message: 'Pool initialized', stats });
-  } catch (error) {
-    log.error(`Initialize pool error: ${error.message}`);
-    res.status(500).json({ error: 'Failed to initialize pool' });
-  }
-});
-
-/**
- * DELETE /api/containers/pool/cleanup
- * Cleanup all pool containers (use with caution)
- */
-router.delete('/pool/cleanup', async (req, res) => {
-  try {
-    const { confirm } = req.body;
-    
-    if (confirm !== 'CLEANUP_POOL') {
-      return res.status(400).json({ 
-        error: 'Confirmation required',
-        message: 'Send { "confirm": "CLEANUP_POOL" } to confirm cleanup'
-      });
-    }
-    
-    await containerPool.cleanup();
-    
-    res.json({ message: 'Pool cleaned up' });
-  } catch (error) {
-    log.error(`Cleanup pool error: ${error.message}`);
-    res.status(500).json({ error: 'Failed to cleanup pool' });
-  }
-});
 
 // ============================================
 // INDIVIDUAL CONTAINER ENDPOINTS
@@ -185,9 +88,6 @@ router.post('/:containerId/recycle', async (req, res) => {
 router.delete('/:containerId', async (req, res) => {
   try {
     const { containerId } = req.params;
-    
-    // Remove from pool if it's there
-    await Models.containerPool().deleteOne({ containerId });
     
     // Remove from mappings if assigned
     await Models.containerMappings().deleteOne({ containerId });
@@ -281,27 +181,20 @@ router.get('/mappings/:projectId', async (req, res) => {
 router.get('/health', async (req, res) => {
   try {
     const dockerAvailable = await DockerUtils.isDockerAvailable();
-    const poolStats = await containerPool.getPoolStats();
     const activeMappings = await Models.containerMappings().countDocuments({ status: 'active' });
     
     const health = {
       docker: dockerAvailable ? 'healthy' : 'unavailable',
-      pool: {
-        status: poolStats.health.unhealthy === 0 ? 'healthy' : 'degraded',
-        ...poolStats
-      },
       activeContainers: activeMappings,
       timestamp: new Date()
     };
     
-    const statusCode = dockerAvailable && poolStats.health.unhealthy === 0 ? 200 : 503;
-    
+    const statusCode = dockerAvailable ? 200 : 503;
     res.status(statusCode).json(health);
   } catch (error) {
     log.error(`Health check error: ${error.message}`);
     res.status(500).json({ 
       docker: 'unknown',
-      pool: 'unknown',
       error: error.message 
     });
   }

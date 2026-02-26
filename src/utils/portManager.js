@@ -34,17 +34,6 @@ class PortManager {
         }
       });
 
-      // Load ports from container pool
-      const poolContainers = await Models.containerPool().find({
-        status: { $in: ['ready', 'starting'] }
-      }).toArray();
-
-      poolContainers.forEach(container => {
-        if (container.hostPort) {
-          this.allocatedPorts.add(container.hostPort);
-        }
-      });
-
       // Load ports from projects with assigned containers
       const projects = await Models.projects().find({
         'container.status': { $in: ['running', 'paused', 'creating'] },

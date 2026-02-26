@@ -21,10 +21,7 @@ const containerRoutes = require('./routes/container.routes');
 // AI modules
 const { aiRoutes } = require('./ai-modules');
 
-// Import container components
-const containerPool = require('./utils/containerPool');
-const poolMonitor = require('./jobs/containerPoolMonitor');
-const idleCheck = require('./jobs/containerIdleCheck');
+// Import container components (on-demand only)
 const resourceMonitor = require('./jobs/resourceMonitor');
 const onDemandContainerService = require('./services/onDemandContainerService');
 const containerService = require('./services/containerService');
@@ -39,15 +36,11 @@ const {
   NODE_ENV,
   PORT: PORT_ENV,
   ENABLE_REQUEST_LOGGING,
-  ENABLE_CONTAINER_POOL,
-  DISABLE_CONTAINER_POOL,
   CORS_ALLOW_ALL,
   CORS_ALLOWED_ORIGINS,
   REQUEST_BODY_LIMIT
 } = process.env;
 
-// Flag: enable pool only if explicitly set and not disabled
-const USE_CONTAINER_POOL = ENABLE_CONTAINER_POOL === 'true' && DISABLE_CONTAINER_POOL !== 'true';
 const JSON_BODY_LIMIT = REQUEST_BODY_LIMIT || '10mb';
 const ALLOW_ALL_ORIGINS = CORS_ALLOW_ALL !== 'false';
 const ALLOWED_ORIGINS = (CORS_ALLOWED_ORIGINS || '')
@@ -186,45 +179,18 @@ const startServer = async () => {
     // Prepare projects directory (runs in parallel with container init)
     const projectsDirReady = ensureProjectsDir();
 
-    // Initialize container system
-    // USE_CONTAINER_POOL=true uses the pre-warmed pool (many containers at startup)
-    // USE_CONTAINER_POOL=false uses on-demand containers (only images ready, no containers)
-    if (USE_CONTAINER_POOL) {
-      try {
-        await Promise.all([
-          projectsDirReady,
-          containerPool.initialize()
-        ]);
-        log.success('Container pool initialized (pre-warmed mode)');
-
-        // Start background jobs for pool management
-        poolMonitor.start();
-        idleCheck.start();
-        log.success('Container pool background jobs started');
-      } catch (containerError) {
-        log.warn('Container pool initialization failed:', containerError);
-        log.warn('Falling back to on-demand container mode');
-        // Fall back to on-demand mode
-        await Promise.all([
-          projectsDirReady,
-          onDemandContainerService.initialize()
-        ]);
-        log.success('On-demand container service initialized (fallback)');
-      }
-    } else {
-      // On-demand mode - just ensure images are ready, no running containers
-      try {
-        await Promise.all([
-          projectsDirReady,
-          onDemandContainerService.initialize()
-        ]);
-        log.success('On-demand container service initialized (no pre-created containers)');
-      } catch (containerError) {
-        log.warn('On-demand container service failed:', containerError);
-        log.warn('Container features will be limited. Ensure Docker is running and images are built.');
-        // Still ensure the projects directory exists/writable
-        await projectsDirReady;
-      }
+    // Initialize container system (on-demand only)
+    try {
+      await Promise.all([
+        projectsDirReady,
+        onDemandContainerService.initialize()
+      ]);
+      log.success('On-demand container service initialized');
+    } catch (containerError) {
+      log.warn('On-demand container service failed:', containerError);
+      log.warn('Container features will be limited. Ensure Docker is running and images are built.');
+      // Still ensure the projects directory exists/writable
+      await projectsDirReady;
     }
 
     // Start resource monitor (always enabled)
@@ -257,12 +223,6 @@ const gracefulShutdown = async (signal) => {
   // Stop background jobs
   resourceMonitor.stop();
   log.success('Resource monitor stopped');
-
-  if (USE_CONTAINER_POOL) {
-    poolMonitor.stop();
-    idleCheck.stop();
-    log.success('Container pool jobs stopped');
-  }
 
   // Cleanup terminal sessions
   terminalService.cleanup();
@@ -314,17 +274,6 @@ const gracefulShutdown = async (signal) => {
       log.success('Port manager cleaned up');
     } catch (error) {
       log.error('Error cleaning up port manager:', error);
-    }
-    
-    // Cleanup container pool if enabled
-    if (USE_CONTAINER_POOL) {
-      try {
-        log.info('Cleaning up container pool...');
-        await containerPool.cleanup();
-        log.success('Container pool cleaned up');
-      } catch (error) {
-        log.error('Error cleaning up container pool:', error);
-      }
     }
     
     // Close database connection

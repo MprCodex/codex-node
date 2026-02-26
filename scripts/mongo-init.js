@@ -43,7 +43,6 @@ db.createCollection('projects');
 db.createCollection('teams');
 db.createCollection('files');
 db.createCollection('containerMappings');
-db.createCollection('containerPool');
 
 // Create indexes for users collection
 db.users.createIndex({ email: 1 }, { unique: true });
@@ -72,15 +71,10 @@ db.containerMappings.createIndex({ status: 1 });
 db.containerMappings.createIndex({ lastActivity: 1 });
 db.containerMappings.createIndex({ containerType: 1 });
 
-// Create indexes for container pool
-db.containerPool.createIndex({ type: 1, status: 1 });
-db.containerPool.createIndex({ containerId: 1 }, { unique: true });
-db.containerPool.createIndex({ createdAt: 1 });
-
 // Create TTL index for expired sessions (if using sessions)
 db.createCollection('sessions');
 db.sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 print('MongoDB initialization complete!');
-print('Collections created: users, projects, teams, files, containerMappings, containerPool, sessions');
+print('Collections created: users, projects, teams, files, containerMappings, sessions');
 print('Indexes created successfully');

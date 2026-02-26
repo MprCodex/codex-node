@@ -8,12 +8,9 @@
  */
 
 const path = require('path');
-const fs = require('fs').promises;
 const DockerUtils = require('../utils/docker');
-const containerPool = require('../utils/containerPool');
 const containerConfig = require('../config/containerConfig');
 const { Models } = require('../models');
-const { containerLogger: log } = require('../utils/logger');
 
 // Lazy-load on-demand service to avoid circular dependency
 let _onDemandService = null;
@@ -23,11 +20,6 @@ const getOnDemandService = () => {
   }
   return _onDemandService;
 };
-
-/**
- * Check if pool mode is enabled
- */
-const isPoolMode = () => process.env.ENABLE_CONTAINER_POOL === 'true';
 
 class ContainerService {
   /**
@@ -39,28 +31,7 @@ class ContainerService {
    * @returns {Promise<Object>} Container details
    */
   async assignContainer(projectId, projectType, teamId) {
-    // Always use on-demand containers so names can match project names
-    const details = await getOnDemandService().getOrCreateContainer(projectId, projectType, teamId);
-
-    // Persist container info to project document for consistency
-    await Models.projects().updateOne(
-      { projectId },
-      {
-        $set: {
-          'container.containerId': details.containerId,
-          'container.containerName': details.containerName,
-          'container.imageName': details.imageName || containerConfig.getImage(containerConfig.getContainerType(projectType)),
-          'container.status': 'running',
-          'container.assignedAt': new Date(),
-          'container.lastUsed': new Date(),
-          'container.hostPort': details.hostPort,
-          'container.internalPort': details.internalPort,
-          'container.error': null
-        }
-      }
-    );
-
-    return details;
+    return getOnDemandService().getOrCreateContainer(projectId, projectType, teamId);
   }
 
   /**
@@ -70,74 +41,10 @@ class ContainerService {
    * @returns {Promise<void>}
    */
   async releaseContainer(projectId, keepContainer = true) {
-    // Use on-demand service if pool is disabled
-    if (!isPoolMode()) {
-      // In on-demand mode:
-      // - If keepContainer=false (project deletion), remove container completely
-      // - If keepContainer=true (temporary pause), just pause the container
-      if (keepContainer) {
-        return getOnDemandService().stopContainer(projectId, true);
-      } else {
-        return getOnDemandService().removeContainer(projectId);
-      }
+    if (keepContainer) {
+      return getOnDemandService().stopContainer(projectId, true);
     }
-
-    // Pool mode - original logic follows
-    const mapping = await Models.containerMappings().findOne({ projectId });
-    
-    if (!mapping) {
-      log.debug(`No container mapping found for project ${projectId}`);
-      return;
-    }
-
-    const project = await Models.projects().findOne({ projectId });
-    const projectPath = project ? this.getProjectPath(projectId, project.teamId) : null;
-
-    try {
-      // Sync files back to host before release
-      if (projectPath) {
-        await DockerUtils.releaseContainer(mapping.containerId, projectPath);
-      }
-
-      // Remove from container mappings
-      await Models.containerMappings().deleteOne({ projectId });
-
-      // Update project to remove container info
-      await Models.projects().updateOne(
-        { projectId },
-        {
-          $set: {
-            container: {
-              containerId: null,
-              containerName: null,
-              imageName: null,
-              status: 'stopped',
-              assignedAt: null,
-              lastUsed: new Date(),
-              hostPort: null,
-              internalPort: null,
-              error: null
-            }
-          }
-        }
-      );
-
-      if (keepContainer) {
-        // Return container to pool
-        await containerPool.returnToPool(mapping, true);
-        log.info(`Container ${mapping.containerId} released and returned to pool`);
-      } else {
-        // Remove container entirely
-        await DockerUtils.removeContainer(mapping.containerId, true);
-        log.info(`Container ${mapping.containerId} released and removed`);
-      }
-    } catch (error) {
-      log.error(`Error releasing container for project ${projectId}: ${error.message}`);
-      // Force remove on error
-      await DockerUtils.removeContainer(mapping.containerId, true).catch(() => {});
-      await Models.containerMappings().deleteOne({ projectId });
-      throw error;
-    }
+    return getOnDemandService().removeContainer(projectId);
   }
 
   /**
@@ -146,51 +53,7 @@ class ContainerService {
    * @returns {Promise<Object|null>} Container details
    */
   async getProjectContainer(projectId) {
-    // Use on-demand service if pool is disabled
-    if (!isPoolMode()) {
-      return getOnDemandService().getProjectContainer(projectId);
-    }
-
-    // Pool mode
-    const mapping = await Models.containerMappings().findOne({ projectId });
-    
-    if (!mapping) {
-      return null;
-    }
-
-    // Verify container is running
-    const status = await DockerUtils.getContainerStatus(mapping.containerId);
-    
-    if (!status) {
-      // Container doesn't exist, clean up mapping
-      await Models.containerMappings().deleteOne({ projectId });
-      return null;
-    }
-
-    // Resume if paused
-    if (status === 'paused') {
-      await DockerUtils.unpauseContainer(mapping.containerId);
-      await this.updateContainerStatus(mapping.containerId, 'active');
-    } else if (status === 'exited' || status === 'stopped') {
-      await DockerUtils.startContainer(mapping.containerId);
-      await this.updateContainerStatus(mapping.containerId, 'active');
-    }
-
-    // Update last activity
-    await Models.containerMappings().updateOne(
-      { containerId: mapping.containerId },
-      { $set: { lastActivity: new Date() } }
-    );
-
-    return {
-      containerId: mapping.containerId,
-      containerName: mapping.containerName,
-      type: mapping.type,
-      hostPort: mapping.hostPort,
-      internalPort: mapping.internalPorts[0],
-      status: 'running',
-      assignedAt: mapping.assignedAt
-    };
+    return getOnDemandService().getProjectContainer(projectId);
   }
 
   /**
@@ -199,28 +62,13 @@ class ContainerService {
    * @returns {Promise<Object>} Container details
    */
   async startContainer(projectId) {
-    const mapping = await Models.containerMappings().findOne({ projectId });
-    
-    if (!mapping) {
-      throw new Error(`No container found for project ${projectId}`);
+    const project = await Models.projects().findOne({ projectId });
+    if (!project) {
+      throw new Error(`No project found for ${projectId}`);
     }
 
-    const status = await DockerUtils.getContainerStatus(mapping.containerId);
-    
-    if (status === 'running') {
-      return this.getContainerDetails(mapping.containerId);
-    }
-
-    if (status === 'paused') {
-      await DockerUtils.unpauseContainer(mapping.containerId);
-    } else {
-      await DockerUtils.startContainer(mapping.containerId);
-    }
-
-    await this.updateContainerStatus(mapping.containerId, 'active');
-    await this.updateProjectContainerStatus(projectId, 'running');
-
-    return this.getContainerDetails(mapping.containerId);
+    const projectType = containerConfig.getContainerType(project.type || project.framework);
+    return getOnDemandService().getOrCreateContainer(projectId, projectType, project.teamId);
   }
 
   /**
@@ -230,37 +78,7 @@ class ContainerService {
    * @returns {Promise<void>}
    */
   async stopContainer(projectId, pause = true) {
-    // Use on-demand service if pool is disabled
-    if (!isPoolMode()) {
-      return getOnDemandService().stopContainer(projectId, pause);
-    }
-
-    // Pool mode
-    const mapping = await Models.containerMappings().findOne({ projectId });
-    
-    if (!mapping) {
-      throw new Error(`No container found for project ${projectId}`);
-    }
-
-    const project = await Models.projects().findOne({ projectId });
-    const projectPath = project ? this.getProjectPath(projectId, project.teamId) : null;
-
-    // Sync files before stopping
-    if (projectPath) {
-      await DockerUtils.syncContainerToHost(mapping.containerId, projectPath);
-    }
-
-    if (pause) {
-      await DockerUtils.pauseContainer(mapping.containerId);
-      await this.updateContainerStatus(mapping.containerId, 'paused');
-      await this.updateProjectContainerStatus(projectId, 'paused');
-    } else {
-      await DockerUtils.stopContainer(mapping.containerId);
-      await this.updateContainerStatus(mapping.containerId, 'idle');
-      await this.updateProjectContainerStatus(projectId, 'stopped');
-    }
-
-    log.info(`Container for project ${projectId} ${pause ? 'paused' : 'stopped'}`);
+    return getOnDemandService().stopContainer(projectId, pause);
   }
 
   /**
@@ -270,32 +88,7 @@ class ContainerService {
    * @returns {Promise<Object>} Execution result
    */
   async execInContainer(projectId, command) {
-    // Use on-demand service if pool is disabled
-    if (!isPoolMode()) {
-      return getOnDemandService().execInContainer(projectId, command);
-    }
-
-    // Pool mode
-    const mapping = await Models.containerMappings().findOne({ projectId });
-    
-    if (!mapping) {
-      throw new Error(`No container found for project ${projectId}`);
-    }
-
-    // Ensure container is running
-    const status = await DockerUtils.getContainerStatus(mapping.containerId);
-    
-    if (status !== 'running') {
-      await this.startContainer(projectId);
-    }
-
-    // Update activity timestamp
-    await Models.containerMappings().updateOne(
-      { containerId: mapping.containerId },
-      { $set: { lastActivity: new Date() } }
-    );
-
-    return DockerUtils.execInContainer(mapping.containerId, command);
+    return getOnDemandService().execInContainer(projectId, command);
   }
 
   /**
@@ -400,17 +193,7 @@ class ContainerService {
    * @returns {Promise<void>}
    */
   async syncProjectFiles(projectId) {
-    const mapping = await Models.containerMappings().findOne({ projectId });
-    
-    if (!mapping) {
-      throw new Error(`No container found for project ${projectId}`);
-    }
-
-    const project = await Models.projects().findOne({ projectId });
-    const projectPath = this.getProjectPath(projectId, project.teamId);
-
-    await DockerUtils.syncContainerToHost(mapping.containerId, projectPath);
-    log.debug(`Files synced for project ${projectId}`);
+    return getOnDemandService().syncToHost(projectId);
   }
 
   /**
@@ -419,17 +202,7 @@ class ContainerService {
    * @returns {Promise<void>}
    */
   async pushProjectFiles(projectId) {
-    const mapping = await Models.containerMappings().findOne({ projectId });
-    
-    if (!mapping) {
-      throw new Error(`No container found for project ${projectId}`);
-    }
-
-    const project = await Models.projects().findOne({ projectId });
-    const projectPath = this.getProjectPath(projectId, project.teamId);
-
-    await DockerUtils.assignContainerToProject(mapping.containerId, projectPath);
-    log.debug(`Files pushed to container for project ${projectId}`);
+    return getOnDemandService().syncToContainer(projectId);
   }
 }
 
