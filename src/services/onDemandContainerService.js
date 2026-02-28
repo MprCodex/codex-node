@@ -72,12 +72,32 @@ class OnDemandContainerService {
    * @returns {Promise<Object>} Container details
    */
   async getOrCreateContainer(projectId, projectType, teamId) {
-    // Check for existing container mapping
+    // Check for existing container mapping in containerMappings collection
     const existingMapping = await Models.containerMappings().findOne({ projectId });
     
     if (existingMapping) {
       log.debug(`Found existing container for project ${projectId}: ${existingMapping.containerId}`);
       return this.ensureContainerRunning(existingMapping, projectId, teamId);
+    }
+
+    // Also check the project document for container info (may exist if mapping was cleaned up)
+    const project = await Models.projects().findOne({ projectId });
+    if (project?.container?.containerId) {
+      log.debug(`Found container info in project document: ${project.container.containerId}`);
+      
+      // Reconstruct mapping from project data and try to use existing container
+      const reconstructedMapping = {
+        containerId: project.container.containerId,
+        containerName: project.container.containerName,
+        type: containerConfig.getContainerType(projectType),
+        projectId,
+        teamId,
+        hostPort: project.container.hostPort,
+        internalPorts: [project.container.internalPort],
+        status: project.container.status || 'unknown'
+      };
+      
+      return this.ensureContainerRunning(reconstructedMapping, projectId, teamId);
     }
 
     // No existing container - create a new one
@@ -136,7 +156,36 @@ class OnDemandContainerService {
     } catch (error) {
       log.error(`Error ensuring container running: ${error.message}`);
       
-      // If container is corrupted, remove mapping and create new one
+      // Handle specific error cases
+      const errorMsg = error.message || '';
+      
+      // Port conflict - the old container's port is in use by another process
+      if (errorMsg.includes('port is already allocated') || errorMsg.includes('address already in use')) {
+        log.warn(`Port conflict for container ${containerId}, removing and recreating with new port`);
+        
+        // Force remove the old container (it's stopped anyway and port is stuck)
+        try {
+          await DockerUtils.removeContainer(containerId, true); // force remove
+        } catch (removeErr) {
+          log.warn(`Could not remove old container: ${removeErr.message}`);
+        }
+        
+        // Clean up mapping and recreate
+        await Models.containerMappings().deleteOne({ projectId });
+        return this.createNewContainer(projectId, mapping.type, teamId);
+      }
+      
+      // Container exists but corrupted - need to remove before recreating
+      if (errorMsg.includes('Conflict') || errorMsg.includes('already in use')) {
+        log.warn(`Container conflict, attempting to remove old container ${containerId}`);
+        try {
+          await DockerUtils.removeContainer(containerId, true);
+        } catch (removeErr) {
+          log.warn(`Could not remove conflicting container: ${removeErr.message}`);
+        }
+      }
+      
+      // Clean up mapping and create new container
       await Models.containerMappings().deleteOne({ projectId });
       return this.createNewContainer(projectId, mapping.type, teamId);
     }
@@ -171,6 +220,19 @@ class OnDemandContainerService {
     // Generate container name using project name + projectId shard to avoid conflicts
     const idShard = projectId.replace(/[^a-z0-9]/gi, '').substring(0, 6) || 'proj';
     const containerName = `codex-${sanitizedName}-${idShard}-${containerType}`;
+    
+    // Check if a container with this name already exists in Docker (orphaned from DB)
+    // This can happen if DB mapping was deleted but Docker container still exists
+    try {
+      const existingContainerId = await DockerUtils.getContainerIdByName(containerName);
+      if (existingContainerId) {
+        log.warn(`Found orphaned container ${existingContainerId} with name ${containerName}, removing...`);
+        await DockerUtils.removeContainer(existingContainerId, true); // force remove
+      }
+    } catch (checkErr) {
+      // Ignore errors - container may not exist
+      log.debug(`No existing container with name ${containerName}: ${checkErr.message}`);
+    }
     
     // Allocate a port
     const hostPort = await portManager.allocatePort();

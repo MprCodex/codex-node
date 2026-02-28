@@ -268,6 +268,25 @@ class DockerUtils {
   }
 
   /**
+   * Get container ID by name
+   * @param {string} containerName - Container name to look up
+   * @returns {Promise<string|null>} Container ID or null if not found
+   */
+  static async getContainerIdByName(containerName) {
+    const result = spawnSync('docker', [
+      'ps', '-a',
+      '--filter', `name=^/${containerName}$`,
+      '--format', '{{.ID}}'
+    ]);
+
+    if (result.status === 0) {
+      const id = result.stdout.toString().trim();
+      return id || null;
+    }
+    return null;
+  }
+
+  /**
    * Remove container
    */
   static async removeContainer(containerId, force = false) {
