@@ -109,7 +109,7 @@ function registerAIHandlers(io, socket) {
   });
 
   // ── ai-debug-error ─────────────────────────────────────────────────────────
-  // Payload: { requestId, command, stdout, stderr, exitCode, filepath, fileContent, language, projectType? }
+  // Payload: { requestId, command, stdout, stderr, exitCode, filepath, fileContent, language, projectId?, cwd?, projectType? }
   // Emits:   ai-error-fix { requestId, chunk, isFinal, error? }
   socket.on('ai-debug-error', async (payload) => {
     const {
@@ -121,6 +121,8 @@ function registerAIHandlers(io, socket) {
       filepath,
       fileContent,
       language,
+      projectId,
+      cwd,
       projectType,
     } = payload ?? {};
 
@@ -136,7 +138,25 @@ function registerAIHandlers(io, socket) {
     if (existingDebug) existingDebug.cancelled = true;
     activeTokens.set(debugKey, cancelToken);
 
-    log.debug(`ai-debug-error  socket=${socket.id}  req=${requestId}  exit=${exitCode}`);
+    // Get container ID from project for live filesystem access
+    let containerId = null;
+    const effectiveProjectId = projectId || socket.projectId;
+    if (effectiveProjectId) {
+      try {
+        const { Models } = require('../../models');
+        const project = await Models.projects().findOne({ projectId: effectiveProjectId });
+        if (project?.container?.containerId && project?.container?.status === 'running') {
+          containerId = project.container.containerId;
+        }
+      } catch (err) {
+        log.warn(`Failed to get container ID: ${err.message}`);
+      }
+    }
+
+    // Use cwd from payload, socket state, or default
+    const effectiveCwd = cwd || socket.terminalCwd || '/workspace';
+
+    log.debug(`ai-debug-error  socket=${socket.id}  req=${requestId}  exit=${exitCode}  project=${effectiveProjectId || 'none'}  cwd=${effectiveCwd}`);
 
     try {
       for await (const chunk of streamErrorAnalysis({
@@ -147,6 +167,9 @@ function registerAIHandlers(io, socket) {
         filepath: filepath || 'unknown',
         fileContent: fileContent || '',
         language: language || 'plaintext',
+        projectId: effectiveProjectId || null,
+        containerId,
+        cwd: effectiveCwd,
         projectType,
         cancelToken,
       })) {

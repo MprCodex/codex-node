@@ -1,0 +1,301 @@
+/**
+ * LangMem - Simple JSON-based context storage for AI modules.
+ *
+ * Stores and retrieves error context per project to help the Error Detective
+ * learn from past errors and provide better solutions. The context includes:
+ *   - Previous errors and their solutions
+ *   - Project structure: directory snapshots per path
+ *   - Common patterns for the project type
+ *
+ * Storage format: JSON file per project in the data directory.
+ * Example file: data/langmem/<projectId>.json
+ *
+ * Schema:
+ * {
+ *   errorHistory: [ { timestamp, command, errorType, diagnosis, solution, correctCommand } ],
+ *   projectStructure: { rootPath, entryPoint, packageManager, mainFiles, capturedAt },
+ *   directorySnapshots: {
+ *     "/workspace": { dirs: [...], files: [...], capturedAt: "..." },
+ *     "/workspace/src": { dirs: [...], files: [...], capturedAt: "..." }
+ *   },
+ *   commonPatterns: [],
+ *   updatedAt: "..."
+ * }
+ */
+
+const fs = require('fs').promises;
+const path = require('path');
+const { createLogger } = require('../../utils/logger');
+
+const log = createLogger('AI:LangMem');
+
+const DATA_DIR = path.resolve(
+  process.env.LANGMEM_DATA_DIR ||
+    path.join(process.cwd(), 'data', 'langmem')
+);
+
+const MAX_ERROR_HISTORY = 10;   // Keep last N errors per project
+const MAX_DIR_SNAPSHOTS = 20;   // Keep at most N directory path snapshots
+const MAX_CONTEXT_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+/**
+ * Ensure the data directory exists.
+ */
+async function ensureDataDir() {
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+  } catch (err) {
+    if (err.code !== 'EEXIST') {
+      log.error(`Failed to create langmem data directory: ${err.message}`);
+    }
+  }
+}
+
+/**
+ * Get the path to a project's context file.
+ * @param {string} projectId
+ * @returns {string}
+ */
+function getContextPath(projectId) {
+  return path.join(DATA_DIR, `${projectId}.json`);
+}
+
+/**
+ * Load context for a project.
+ * @param {string} projectId
+ * @returns {Promise<object>} Project context
+ */
+async function loadContext(projectId) {
+  if (!projectId) return createEmptyContext();
+
+  await ensureDataDir();
+  const contextPath = getContextPath(projectId);
+
+  try {
+    const data = await fs.readFile(contextPath, 'utf-8');
+    const context = JSON.parse(data);
+
+    // Prune old entries
+    const now = Date.now();
+    if (context.errorHistory) {
+      context.errorHistory = context.errorHistory.filter(
+        (e) => now - new Date(e.timestamp).getTime() < MAX_CONTEXT_AGE_MS
+      );
+    }
+
+    return context;
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return createEmptyContext();
+    }
+    log.warn(`Failed to load context for ${projectId}: ${err.message}`);
+    return createEmptyContext();
+  }
+}
+
+/**
+ * Save context for a project.
+ * @param {string} projectId
+ * @param {object} context
+ */
+async function saveContext(projectId, context) {
+  if (!projectId) return;
+
+  await ensureDataDir();
+  const contextPath = getContextPath(projectId);
+
+  try {
+    context.updatedAt = new Date().toISOString();
+    await fs.writeFile(contextPath, JSON.stringify(context, null, 2));
+    log.debug(`Saved context for project ${projectId}`);
+  } catch (err) {
+    log.error(`Failed to save context for ${projectId}: ${err.message}`);
+  }
+}
+
+/**
+ * Create an empty context object.
+ * @returns {object}
+ */
+function createEmptyContext() {
+  return {
+    errorHistory: [],
+    projectStructure: null,
+    directorySnapshots: {},  // keyed by absolute path
+    commonPatterns: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Record an error and its solution for future reference.
+ * @param {string} projectId
+ * @param {object} errorData
+ * @param {string} errorData.command - The failed command
+ * @param {string} errorData.errorType - Type of error (e.g., "syntax", "command", "dependency")
+ * @param {string} errorData.diagnosis - AI diagnosis
+ * @param {string} errorData.solution - The solution provided
+ * @param {string} [errorData.correctCommand] - The correct command if applicable
+ */
+async function recordError(projectId, errorData) {
+  if (!projectId) return;
+
+  const context = await loadContext(projectId);
+
+  const entry = {
+    timestamp: new Date().toISOString(),
+    command: errorData.command,
+    errorType: errorData.errorType,
+    diagnosis: errorData.diagnosis,
+    solution: errorData.solution,
+    correctCommand: errorData.correctCommand || null,
+  };
+
+  // Add to history, keeping only the most recent entries
+  context.errorHistory.unshift(entry);
+  if (context.errorHistory.length > MAX_ERROR_HISTORY) {
+    context.errorHistory = context.errorHistory.slice(0, MAX_ERROR_HISTORY);
+  }
+
+  await saveContext(projectId, context);
+}
+
+/**
+ * Update the stored project structure metadata.
+ * @param {string} projectId
+ * @param {object} structure - Project structure info (files, dirs, etc.)
+ */
+async function updateProjectStructure(projectId, structure) {
+  if (!projectId || !structure) return;
+
+  const context = await loadContext(projectId);
+  context.projectStructure = {
+    ...structure,
+    capturedAt: new Date().toISOString(),
+  };
+  await saveContext(projectId, context);
+}
+
+/**
+ * Save a live directory listing snapshot for a given path.
+ * This is the primary source of truth for directory contents.
+ *
+ * @param {string} projectId
+ * @param {string} dirPath - Absolute path inside the container (e.g. /workspace)
+ * @param {{ dirs: string[], files: string[] }} listing
+ */
+async function updateDirectorySnapshot(projectId, dirPath, listing) {
+  if (!projectId || !dirPath || !listing) return;
+
+  const context = await loadContext(projectId);
+
+  if (!context.directorySnapshots) {
+    context.directorySnapshots = {};
+  }
+
+  context.directorySnapshots[dirPath] = {
+    dirs: listing.dirs || [],
+    files: listing.files || [],
+    capturedAt: new Date().toISOString(),
+  };
+
+  // Evict oldest entries if over the limit
+  const keys = Object.keys(context.directorySnapshots);
+  if (keys.length > MAX_DIR_SNAPSHOTS) {
+    keys
+      .sort((a, b) => new Date(context.directorySnapshots[a].capturedAt) - new Date(context.directorySnapshots[b].capturedAt))
+      .slice(0, keys.length - MAX_DIR_SNAPSHOTS)
+      .forEach((k) => delete context.directorySnapshots[k]);
+  }
+
+  await saveContext(projectId, context);
+  log.debug(`Saved directory snapshot for ${dirPath} in project ${projectId}  dirs=${listing.dirs.length}  files=${listing.files.length}`);
+}
+
+/**
+ * Get relevant past errors that might help diagnose current error.
+ * @param {string} projectId
+ * @param {string} errorSignature - A hash/signature of the current error
+ * @returns {Promise<object[]>} Related past errors
+ */
+async function getRelevantHistory(projectId, errorSignature) {
+  if (!projectId) return [];
+
+  const context = await loadContext(projectId);
+  return context.errorHistory.slice(0, 3); // Return most recent 3
+}
+
+/**
+ * Build context string for the AI prompt from persisted langmem data.
+ * This supplements the live directory listing fetched at request time.
+ *
+ * @param {string} projectId
+ * @param {string} [currentCwd] - The cwd for the current request, to prioritise that snapshot
+ * @returns {Promise<string>} Context string for the prompt
+ */
+async function buildContextForPrompt(projectId, currentCwd) {
+  if (!projectId) return '';
+
+  const context = await loadContext(projectId);
+  const parts = [];
+
+  // Add project structure metadata if available
+  if (context.projectStructure) {
+    const struct = context.projectStructure;
+    if (struct.rootPath) parts.push(`Project root: ${struct.rootPath}`);
+    if (struct.entryPoint) parts.push(`Entry point: ${struct.entryPoint}`);
+    if (struct.packageManager) parts.push(`Package manager: ${struct.packageManager}`);
+    if (struct.mainFiles && struct.mainFiles.length > 0) {
+      parts.push(`Key files: ${struct.mainFiles.slice(0, 8).join(', ')}`);
+    }
+  }
+
+  // Add stored directory snapshots
+  const snapshots = context.directorySnapshots || {};
+  const snapshotKeys = Object.keys(snapshots);
+  if (snapshotKeys.length > 0) {
+    // Sort: current cwd first, then others alphabetically
+    const sorted = snapshotKeys.sort((a, b) => {
+      if (currentCwd && a === currentCwd) return -1;
+      if (currentCwd && b === currentCwd) return 1;
+      return a.localeCompare(b);
+    });
+
+    parts.push('\nKnown filesystem layout (from previous scans):');
+    for (const dirPath of sorted) {
+      const snap = snapshots[dirPath];
+      const age = Math.round((Date.now() - new Date(snap.capturedAt).getTime()) / 1000);
+      const ageStr = age < 60 ? `${age}s ago` : age < 3600 ? `${Math.round(age / 60)}m ago` : `${Math.round(age / 3600)}h ago`;
+      if (snap.dirs.length > 0) {
+        parts.push(`  ${dirPath}/ subdirs: ${snap.dirs.join(', ')}  [scanned ${ageStr}]`);
+      }
+      if (snap.files.length > 0) {
+        parts.push(`  ${dirPath}/ files: ${snap.files.join(', ')}`);
+      }
+    }
+  }
+
+  // Add relevant error history
+  if (context.errorHistory && context.errorHistory.length > 0) {
+    const recentErrors = context.errorHistory.slice(0, 3);
+    parts.push('\nRecent errors in this project:');
+    recentErrors.forEach((err, i) => {
+      parts.push(`${i + 1}. ${err.errorType}: "${err.command}" → ${err.diagnosis}`);
+      if (err.correctCommand) {
+        parts.push(`   Fixed with: ${err.correctCommand}`);
+      }
+    });
+  }
+
+  return parts.join('\n');
+}
+
+module.exports = {
+  loadContext,
+  saveContext,
+  recordError,
+  updateProjectStructure,
+  updateDirectorySnapshot,
+  getRelevantHistory,
+  buildContextForPrompt,
+};

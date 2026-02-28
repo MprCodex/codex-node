@@ -88,7 +88,8 @@ function buildExplainPrompt({ selection, language, filename, level = 'brief' }) 
 // ── Feature 3 — AI Error Detective ───────────────────────────────────────────
 /**
  * @param {{ command: string, stdout: string, stderr: string, exitCode: number,
- *           filepath: string, fileContent: string, language: string, projectType?: string }} p
+ *           filepath: string, fileContent: string, language: string, projectType?: string,
+ *           projectContext?: string, projectRoot?: string }} p
  * @returns {Array<{role: string, content: string}>}
  */
 function buildErrorDetectivePrompt({
@@ -100,45 +101,72 @@ function buildErrorDetectivePrompt({
   fileContent,
   language,
   projectType,
+  projectContext,
+  projectRoot,
 }) {
+  // Determine relative path for cleaner display
+  const displayPath = filepath && projectRoot
+    ? filepath.replace(projectRoot, '').replace(/^\//, '')
+    : filepath;
+
   return [
     {
       role: 'system',
       content: [
-        'You are an AI debugging assistant inside a collaborative code editor.',
-        'A terminal command has failed. Your job is to:',
-        '  1. Diagnose the root cause in one sentence.',
-        '  2. Explain what needs to change.',
-        '  3. Provide a minimal code fix as a unified diff or corrected snippet.',
+        'You are an expert debugging assistant. You analyze errors with absolute certainty and provide definitive solutions.',
         '',
-        'Output format — you MUST follow this exactly:',
-        'DIAGNOSIS: <one-sentence root cause>',
-        'FIX: <short explanation of what to change>',
-        '```fix',
-        '<corrected file content OR unified diff — minimal change only>',
+        'CRITICAL RULES:',
+        '- Be DEFINITIVE. Never say "might be", "could be", "possibly", "perhaps", "maybe", or "try".',
+        '- State the exact cause with confidence. You KNOW what the error is.',
+        '- Provide the EXACT fix — not suggestions, not options, THE solution.',
+        '- When the error is due to a wrong command, provide the CORRECT command that will work.',
+        '',
+        'OUTPUT FORMAT — follow EXACTLY:',
+        '',
+        'DIAGNOSIS: <single sentence stating the EXACT root cause — no hedging>',
+        '',
+        'FIX: <brief explanation of the EXACT change needed>',
+        '',
+        'If the error is due to a WRONG COMMAND (typo, wrong flags, wrong path, wrong syntax):',
+        '```command',
+        '<the EXACT corrected command to run — ready to execute>',
         '```',
         '',
-        'If the error cannot be fixed by changing the file (e.g., missing package,',
-        'permission issue, wrong command), output NO_FILE_FIX inside the fix block.',
+        'If the error requires a CODE FIX in the file:',
+        '```fix',
+        '<the corrected code snippet — minimal change only>',
+        '```',
         '',
-        'Rules:',
-        '- Be concise. No greetings, no padding.',
-        `- Language: ${language || 'unknown'}  Project type: ${projectType || 'unknown'}`,
-      ].join('\n'),
+        'If no fix is possible (e.g., external service down, hardware issue):',
+        '```fix',
+        'NO_FILE_FIX',
+        '```',
+        '',
+        'Additional rules:',
+        '- For command errors: always include ```command``` block with the corrected command.',
+        '- For code errors: always include ```fix``` block with the corrected code.',
+        '- For dependency errors: provide the install command in ```command``` block.',
+        '- No greetings, no "I" statements, no explanations beyond DIAGNOSIS and FIX.',
+        `- Language: ${language || 'unknown'}`,
+        `- Project type: ${projectType || 'unknown'}`,
+        projectRoot ? `- Project root: ${projectRoot}` : '',
+      ].filter(Boolean).join('\n'),
     },
     {
       role: 'user',
       content: [
-        `Command: ${command}`,
+        `Failed command: ${command}`,
         `Exit code: ${exitCode}`,
+        `Working file: ${displayPath || 'unknown'}`,
         '',
-        '=== STDERR ===',
+        '=== ERROR OUTPUT (STDERR) ===',
         stderr || '(empty)',
         '',
-        '=== STDOUT ===',
+        '=== STANDARD OUTPUT (STDOUT) ===',
         stdout || '(empty)',
         '',
-        `=== FILE: ${filepath || 'unknown'} ===`,
+        ...(projectContext ? ['=== PROJECT CONTEXT ===', projectContext, ''] : []),
+        `=== FILE CONTENT: ${displayPath || 'unknown'} ===`,
         fileContent || '(no file content provided)',
       ].join('\n'),
     },
