@@ -4,6 +4,104 @@ const containerService = require('../services/containerService');
 const { socketLogger: log } = require('../utils/logger');
 const { activeSessions, projectStreamProcesses } = require('./socketState');
 
+const LAST_USER_STOP_DELAY_MS = Math.max(
+  0,
+  Number.parseInt(process.env.LAST_USER_CONTAINER_STOP_DELAY_MS || '0', 10) || 0
+);
+
+function getRoomSize(io, roomName) {
+  return io.sockets.adapter.rooms.get(roomName)?.size || 0;
+}
+
+async function stopContainerIfProjectEmpty(io, teamId, projectId, reason) {
+  const roomName = `${teamId}-${projectId}`;
+  const roomSize = getRoomSize(io, roomName);
+
+  if (roomSize > 0) {
+    log.debug(
+      `Skip stop for ${projectId}: ${roomSize} active socket(s) still in room (${reason})`
+    );
+    return;
+  }
+
+  const project = await Models.projects().findOne({ projectId });
+  if (!project?.container?.containerId) {
+    return;
+  }
+
+  const status = project.container.status;
+  if (status !== 'running' && status !== 'paused') {
+    return;
+  }
+
+  try {
+    await containerService.stopContainer(projectId, false);
+    log.info(`Project ${projectId} container stopped (${reason})`);
+  } catch (error) {
+    log.error(`Failed to stop container for ${projectId}: ${error.message}`);
+  }
+}
+
+function scheduleStopIfProjectEmpty(io, teamId, projectId, reason) {
+  setTimeout(async () => {
+    try {
+      await stopContainerIfProjectEmpty(io, teamId, projectId, reason);
+    } catch (error) {
+      log.error(`Delayed stop check failed for ${projectId}: ${error.message}`);
+    }
+  }, LAST_USER_STOP_DELAY_MS);
+}
+
+async function releaseSocketProjectState(io, socket, session, leaveReason) {
+  const { teamId, projectId } = session;
+  const roomName = `${teamId}-${projectId}`;
+
+  // Find all files locked by this user BEFORE deleting
+  const userLocks = await Models.fileLocks().find({
+    socketId: socket.id
+  }).toArray();
+
+  // Remove all locks held by this user
+  await Models.fileLocks().deleteMany({
+    socketId: socket.id
+  });
+
+  // Emit file-closed for each file that was locked
+  if (userLocks.length > 0) {
+    for (const lock of userLocks) {
+      socket.to(roomName).emit('file-closed', {
+        filename: lock.filename,
+        userId: socket.userId
+      });
+    }
+    log.debug(`Released ${userLocks.length} file locks for user ${socket.username}`);
+  }
+
+  await Models.sessions().deleteOne({ socketId: socket.id });
+  activeSessions.delete(socket.id);
+
+  if (socket.currentRoom === roomName) {
+    socket.to(roomName).emit('user-left', {
+      userId: socket.userId,
+      username: socket.username,
+      reason: leaveReason
+    });
+  }
+
+  socket.leave(roomName);
+  if (socket.currentRoom === roomName) {
+    socket.currentRoom = null;
+  }
+
+  scheduleStopIfProjectEmpty(io, teamId, projectId, leaveReason);
+
+  // Stop terminal stream once room is empty
+  if (projectStreamProcesses.has(projectId) && getRoomSize(io, roomName) === 0) {
+    projectStreamProcesses.get(projectId).kill();
+    projectStreamProcesses.delete(projectId);
+  }
+}
+
 /**
  * Register session-related socket handlers
  */
@@ -14,6 +112,16 @@ function registerSessionHandlers(io, socket) {
   socket.on('join-project', async (data) => {
     try {
       const { teamId, projectId } = data;
+
+      // If user was already in a different project on this socket,
+      // cleanly leave it first so its container can be stopped.
+      const previousSession = activeSessions.get(socket.id);
+      if (
+        previousSession &&
+        (previousSession.teamId !== teamId || previousSession.projectId !== projectId)
+      ) {
+        await releaseSocketProjectState(io, socket, previousSession, 'switched-project');
+      }
 
       // Verify access
       const team = await Models.teams().findOne({ teamId });
@@ -128,6 +236,29 @@ function registerSessionHandlers(io, socket) {
   });
 
   /**
+   * Explicitly leave current project without disconnecting socket
+   */
+  socket.on('leave-project', async () => {
+    try {
+      const session = activeSessions.get(socket.id);
+      if (!session) {
+        return;
+      }
+
+      await releaseSocketProjectState(io, socket, session, 'left-project');
+      socket.teamId = null;
+      socket.projectId = null;
+
+      socket.emit('left-project', {
+        message: 'Successfully left project'
+      });
+    } catch (error) {
+      log.error(`Leave project error: ${error.message}`);
+      socket.emit('error', { message: 'Failed to leave project' });
+    }
+  });
+
+  /**
    * Handle disconnection
    */
   socket.on('disconnect', async () => {
@@ -137,77 +268,7 @@ function registerSessionHandlers(io, socket) {
       const session = activeSessions.get(socket.id);
       
       if (session) {
-        const { teamId, projectId } = session;
-
-        // Find all files locked by this user BEFORE deleting
-        const userLocks = await Models.fileLocks().find({
-          socketId: socket.id
-        }).toArray();
-
-        // Remove all locks held by this user
-        await Models.fileLocks().deleteMany({
-          socketId: socket.id
-        });
-
-        // Emit file-closed for each file that was locked
-        // This notifies other users that these files are now available
-        if (socket.currentRoom && userLocks.length > 0) {
-          for (const lock of userLocks) {
-            socket.to(socket.currentRoom).emit('file-closed', {
-              filename: lock.filename,
-              userId: socket.userId
-            });
-          }
-          log.debug(`Released ${userLocks.length} file locks for disconnected user ${socket.username}`);
-        }
-
-        // Remove session
-        await Models.sessions().deleteOne({ socketId: socket.id });
-        activeSessions.delete(socket.id);
-
-        // Notify others
-        if (socket.currentRoom) {
-          socket.to(socket.currentRoom).emit('user-left', {
-            userId: socket.userId,
-            username: socket.username
-          });
-        }
-
-        // Check if anyone else is in the project
-        const remainingSessions = await Models.sessions().countDocuments({
-          teamId,
-          projectId
-        });
-
-        // Pause container if no one is connected
-        if (remainingSessions === 0) {
-          const project = await Models.projects().findOne({ projectId });
-          
-          if (project && project.container?.status === 'running') {
-            setTimeout(async () => {
-              // Double check after delay
-              const stillEmpty = await Models.sessions().countDocuments({
-                teamId,
-                projectId
-              });
-
-              if (stillEmpty === 0) {
-                try {
-                  await containerService.stopContainer(projectId, true); // pause=true
-                  log.info(`Project ${projectId} container paused due to inactivity`);
-                } catch (err) {
-                  log.error(`Failed to pause container for ${projectId}: ${err.message}`);
-                }
-              }
-            }, parseInt(process.env.SESSION_IDLE_TIMEOUT_MS) || 30000);
-          }
-
-          // Stop terminal stream
-          if (projectStreamProcesses.has(projectId)) {
-            projectStreamProcesses.get(projectId).kill();
-            projectStreamProcesses.delete(projectId);
-          }
-        }
+        await releaseSocketProjectState(io, socket, session, 'disconnected');
       }
     } catch (error) {
       log.error(`Disconnect handler error: ${error.message}`);

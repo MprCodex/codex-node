@@ -8,6 +8,28 @@ const { projectStreamProcesses, DEFAULT_WORKDIR, resolveWorkingDir } = require('
 // Track running processes per socket so they can be killed on disconnect or new command
 const activeProcesses = new Map(); // socketId -> child_process
 
+function interruptProcess(socketId, signal = 'SIGTERM') {
+  const proc = activeProcesses.get(socketId);
+  if (!proc) return false;
+
+  let interrupted = false;
+
+  // For interactive TTY commands, sending ETX behaves like real Ctrl+C.
+  if (proc.stdin && !proc.stdin.destroyed) {
+    try {
+      proc.stdin.write('\x03');
+      interrupted = true;
+    } catch (_) { /* ignore */ }
+  }
+
+  try {
+    proc.kill(signal);
+    interrupted = true;
+  } catch (_) { /* ignore */ }
+
+  return interrupted;
+}
+
 /**
  * Register terminal-related socket handlers
  */
@@ -147,9 +169,7 @@ function registerTerminalHandlers(io, socket) {
 
       // Kill any previously running process for this socket
       if (activeProcesses.has(socket.id)) {
-        try {
-          activeProcesses.get(socket.id).kill();
-        } catch (_) { /* ignore */ }
+        interruptProcess(socket.id);
         activeProcesses.delete(socket.id);
       }
 
@@ -232,22 +252,25 @@ function registerTerminalHandlers(io, socket) {
    */
   socket.on('terminal-kill', () => {
     if (activeProcesses.has(socket.id)) {
-      try {
-        activeProcesses.get(socket.id).kill('SIGINT');
-      } catch (_) { /* ignore */ }
-      activeProcesses.delete(socket.id);
-      socket.emit('terminal-output', { type: 'stderr', data: '^C\n' });
-      const cwd = socket.terminalCwd || DEFAULT_WORKDIR;
-      socket.emit('command-result', { code: 130, stdout: '', stderr: '', cwd });
+      const interrupted = interruptProcess(socket.id, 'SIGINT');
+
+      // If the process ignores Ctrl+C, force kill it shortly after.
+      setTimeout(() => {
+        if (activeProcesses.has(socket.id)) {
+          interruptProcess(socket.id, 'SIGKILL');
+        }
+      }, 750);
+
+      if (interrupted) {
+        socket.emit('terminal-output', { type: 'stderr', data: '^C\n' });
+      }
     }
   });
 
   // Cleanup on disconnect
   socket.on('disconnect', () => {
     if (activeProcesses.has(socket.id)) {
-      try {
-        activeProcesses.get(socket.id).kill();
-      } catch (_) { /* ignore */ }
+      interruptProcess(socket.id);
       activeProcesses.delete(socket.id);
     }
   });

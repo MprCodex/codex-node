@@ -149,6 +149,24 @@ class DockerUtils {
   }
 
   /**
+   * Update container restart policy
+   * @param {string} containerId
+   * @param {'no'|'unless-stopped'|'always'|'on-failure'} policy
+   */
+  static async setRestartPolicy(containerId, policy = 'no') {
+    return new Promise((resolve, reject) => {
+      const updateProcess = spawnSync('docker', ['update', '--restart', policy, containerId]);
+
+      if (updateProcess.status === 0) {
+        log.debug(`Container ${containerId} restart policy set to ${policy}`);
+        resolve();
+      } else {
+        reject(new Error(`Failed to update restart policy: ${updateProcess.stderr.toString()}`));
+      }
+    });
+  }
+
+  /**
    * Execute command in container (buffered — waits for completion)
    */
   static async execInContainer(containerId, command) {

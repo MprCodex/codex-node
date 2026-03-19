@@ -124,6 +124,7 @@ class FileService {
 
     try {
       const stats = await fs.stat(fullPath);
+      const entryType = stats.isDirectory() ? 'directory' : 'file';
       
       if (stats.isDirectory()) {
         throw new Error('Cannot read directory as file');
@@ -324,7 +325,7 @@ class FileService {
 
       await this.updateFilesystemStats(projectId);
 
-      return { success: true, path: safePath };
+      return { success: true, path: safePath, type: entryType };
 
     } catch (error) {
       if (error.code === 'ENOENT') {

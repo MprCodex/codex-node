@@ -8,6 +8,7 @@ const { authMiddleware } = require('../middleware/auth');
 const { verifyProjectAccess } = require('../middleware/teamAuth');
 const containerService = require('../services/containerService');
 const containerConfig = require('../config/containerConfig');
+const DockerUtils = require('../utils/docker');
 const { projectLogger: log } = require('../utils/logger');
 
 const router = express.Router();
@@ -133,7 +134,65 @@ router.get('/', async (req, res) => {
 
     const projects = await Models.projects().find({ teamId: { $in: teamIds } }).toArray();
 
-    res.json({ projects });
+    const projectIds = projects.map((project) => project.projectId);
+    const sessionsByProject = projectIds.length > 0
+      ? await Models.sessions().aggregate([
+        { $match: { projectId: { $in: projectIds } } },
+        {
+          $group: {
+            _id: '$projectId',
+            activeSessionCount: { $sum: 1 },
+            activeUserIds: { $addToSet: '$userId' }
+          }
+        }
+      ]).toArray()
+      : [];
+
+    const sessionsMap = new Map(
+      sessionsByProject.map((entry) => [entry._id, entry])
+    );
+
+    const projectsWithActivity = await Promise.all(projects.map(async (project) => {
+      const sessionStats = sessionsMap.get(project.projectId);
+      const activeUserIds = Array.isArray(sessionStats?.activeUserIds)
+        ? sessionStats.activeUserIds
+        : [];
+
+      const activeTeammateCount = activeUserIds.filter(
+        (id) => String(id) !== String(userId)
+      ).length;
+
+      // Resolve runtime status from Docker to avoid stale DB/UI state.
+      let runtimeStatus = project.container?.status || 'not-assigned';
+      const containerId = project.container?.containerId;
+
+      if (containerId) {
+        const dockerStatus = await DockerUtils.getContainerStatus(containerId);
+
+        if (dockerStatus === 'running' || dockerStatus === 'paused') {
+          runtimeStatus = dockerStatus;
+        } else if (dockerStatus === 'exited' || dockerStatus === 'dead' || dockerStatus === 'created') {
+          runtimeStatus = 'stopped';
+        } else if (!dockerStatus) {
+          runtimeStatus = 'stopped';
+        }
+      }
+
+      const canForceStop = runtimeStatus === 'running' && activeTeammateCount === 0;
+
+      return {
+        ...project,
+        container: {
+          ...project.container,
+          status: runtimeStatus
+        },
+        activeSessionCount: sessionStats?.activeSessionCount || 0,
+        activeTeammateCount,
+        canForceStop
+      };
+    }));
+
+    res.json({ projects: projectsWithActivity });
   } catch (error) {
     log.error(`List projects error: ${error.message}`);
     res.status(500).json({ error: 'Failed to list projects' });
@@ -318,7 +377,22 @@ router.post('/:projectId/container/start', verifyProjectAccess, async (req, res)
 router.post('/:projectId/container/stop', verifyProjectAccess, async (req, res) => {
   try {
     const { project } = req;
+    const { userId } = req.user;
     const { pause = true } = req.body;
+
+    // Hard-stop is denied if any teammate (excluding requester) is currently active.
+    if (pause === false) {
+      const activeTeammateCount = await Models.sessions().countDocuments({
+        projectId: project.projectId,
+        userId: { $ne: userId }
+      });
+
+      if (activeTeammateCount > 0) {
+        return res.status(409).json({
+          error: 'Cannot stop container while teammates are active in this project'
+        });
+      }
+    }
 
     await containerService.stopContainer(project.projectId, pause);
 

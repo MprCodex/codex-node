@@ -127,6 +127,11 @@ class OnDemandContainerService {
 
       if (status === 'running') {
         // Already running - just update activity
+        try {
+          await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
+        } catch (policyError) {
+          log.warn(`Could not restore restart policy for ${containerId}: ${policyError.message}`);
+        }
         await this.updateActivity(containerId);
         return this.formatContainerDetails(mapping, 'running');
       }
@@ -134,6 +139,11 @@ class OnDemandContainerService {
       if (status === 'paused') {
         // Unpause the container
         log.info(`Resuming paused container ${containerId} for project ${projectId}`);
+        try {
+          await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
+        } catch (policyError) {
+          log.warn(`Could not restore restart policy for ${containerId}: ${policyError.message}`);
+        }
         await DockerUtils.unpauseContainer(containerId);
         await this.updateContainerStatus(containerId, 'active');
         return this.formatContainerDetails(mapping, 'running');
@@ -142,6 +152,11 @@ class OnDemandContainerService {
       if (status === 'exited' || status === 'stopped' || status === 'created') {
         // Start the stopped container
         log.info(`Starting stopped container ${containerId} for project ${projectId}`);
+        try {
+          await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
+        } catch (policyError) {
+          log.warn(`Could not restore restart policy for ${containerId}: ${policyError.message}`);
+        }
         await DockerUtils.startContainer(containerId);
         await this.updateContainerStatus(containerId, 'active');
         return this.formatContainerDetails(mapping, 'running');
@@ -149,6 +164,11 @@ class OnDemandContainerService {
 
       // Unknown status - try to start anyway
       log.warn(`Container ${containerId} has unknown status: ${status}, attempting start`);
+      try {
+        await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
+      } catch (policyError) {
+        log.warn(`Could not restore restart policy for ${containerId}: ${policyError.message}`);
+      }
       await DockerUtils.startContainer(containerId);
       await this.updateContainerStatus(containerId, 'active');
       return this.formatContainerDetails(mapping, 'running');
@@ -352,6 +372,15 @@ class OnDemandContainerService {
         log.info(`Container ${mapping.containerId} paused for project ${projectId}`);
       } else {
         log.info(`Stopping container ${mapping.containerId}...`);
+        // Explicit hard-stop should not auto-restart.
+        if (!pause) {
+          try {
+            await DockerUtils.setRestartPolicy(mapping.containerId, 'no');
+          } catch (policyError) {
+            log.warn(`Could not disable restart policy for ${mapping.containerId}: ${policyError.message}`);
+          }
+        }
+
         await DockerUtils.stopContainer(mapping.containerId);
         await this.updateContainerStatus(mapping.containerId, 'stopped');
         log.info(`Container ${mapping.containerId} stopped for project ${projectId}`);
