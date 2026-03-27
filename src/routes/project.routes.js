@@ -218,7 +218,8 @@ router.get('/:projectId', verifyProjectAccess, async (req, res) => {
  */
 router.patch('/:projectId', verifyProjectAccess, [
   body('name').optional().trim().isLength({ min: 1 }),
-  body('status').optional().isString()
+  body('status').optional().isString(),
+  body('notes').optional().isString()
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -226,9 +227,10 @@ router.patch('/:projectId', verifyProjectAccess, [
 
     const { projectId } = req.params;
     const updateFields = {};
-    const { name, status } = req.body;
+    const { name, status, notes } = req.body;
     if (name) updateFields.name = name;
     if (status) updateFields.status = status;
+    if (notes !== undefined) updateFields.notes = notes;
 
     if (Object.keys(updateFields).length === 0) {
       return res.status(400).json({ error: 'No updatable fields provided' });

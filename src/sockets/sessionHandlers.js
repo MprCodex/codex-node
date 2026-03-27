@@ -225,7 +225,8 @@ function registerSessionHandlers(io, socket) {
       socket.emit('joined-project', {
         message: 'Successfully joined project',
         projectId,
-        teamId
+        teamId,
+        notes: project.notes || ''
       });
 
       log.info(`${socket.username} joined project ${projectId}`);

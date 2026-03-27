@@ -1,4 +1,8 @@
 const { socketLogger: log } = require('../utils/logger');
+const { Models } = require('../models');
+
+// Per-project debounce timers for note persistence
+const noteDebounceTimers = new Map();
 
 /**
  * Register collaboration-related socket handlers
@@ -66,6 +70,28 @@ function registerCollaborationHandlers(io, socket) {
         username: socket.username,
         timestamp: Date.now()
       });
+
+      // Debounce DB persistence (2s) to avoid a write on every keystroke
+      const projectId = socket.projectId;
+      if (projectId) {
+        if (noteDebounceTimers.has(projectId)) {
+          clearTimeout(noteDebounceTimers.get(projectId));
+        }
+        noteDebounceTimers.set(
+          projectId,
+          setTimeout(async () => {
+            noteDebounceTimers.delete(projectId);
+            try {
+              await Models.projects().updateOne(
+                { projectId },
+                { $set: { notes: content } }
+              );
+            } catch (dbErr) {
+              log.error(`Failed to persist notes for project ${projectId}: ${dbErr.message}`);
+            }
+          }, 2000)
+        );
+      }
     } catch (error) {
       log.error(`Note update error: ${error.message}`);
     }
