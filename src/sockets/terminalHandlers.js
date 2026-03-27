@@ -8,6 +8,11 @@ const { projectStreamProcesses, DEFAULT_WORKDIR, resolveWorkingDir } = require('
 // Track running processes per socket so they can be killed on disconnect or new command
 const activeProcesses = new Map(); // socketId -> child_process
 
+// Matches common dev-server "I'm listening" output lines.
+// Captures the internal port number so we can map it to the host port.
+// Handles: localhost:PORT, 127.0.0.1:PORT, 0.0.0.0:PORT
+const SERVER_READY_REGEX = /(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})/i;
+
 function interruptProcess(socketId, signal = 'SIGTERM') {
   const proc = activeProcesses.get(socketId);
   if (!proc) return false;
@@ -174,14 +179,40 @@ function registerTerminalHandlers(io, socket) {
       }
 
       // Use streaming exec so output appears in real-time
+      let previewUrlEmitted = false;
+
       const { process: execProc, done } = DockerUtils.streamExecInContainer(
         containerId,
         `cd ${currentCwd} && ${rawCommand}`,
-        (chunk) => {
+        async (chunk) => {
           // Send each chunk live to the client
           socket.emit('terminal-output', chunk);
           // Also broadcast to room for collaboration
           socket.to(socket.currentRoom).emit('terminal-output', chunk);
+
+          // Detect when a dev server announces it's ready and inject a preview URL.
+          // Only emit once per command run to avoid spamming on repeated log lines.
+          if (!previewUrlEmitted && chunk.type === 'stdout' && chunk.data) {
+            const portMatch = chunk.data.match(SERVER_READY_REGEX);
+            if (portMatch) {
+              previewUrlEmitted = true;
+              try {
+                const mapping = await Models.containerMappings().findOne({ projectId });
+                if (mapping?.hostPort) {
+                  const publicHost = process.env.PUBLIC_HOST || 'localhost';
+                  const previewUrl = `http://${publicHost}:${mapping.hostPort}`;
+                  const banner =
+                    `\r\n\x1b[1;36m┌─ Live Preview ─────────────────────────────┐\x1b[0m\r\n` +
+                    `\x1b[1;36m│\x1b[0m  \x1b[1;37m${previewUrl}\x1b[0m\r\n` +
+                    `\x1b[1;36m└────────────────────────────────────────────┘\x1b[0m\r\n`;
+                  socket.emit('terminal-output', { type: 'stdout', data: banner });
+                  socket.to(socket.currentRoom).emit('terminal-output', { type: 'stdout', data: banner });
+                }
+              } catch (err) {
+                log.warn(`Could not emit preview URL: ${err.message}`);
+              }
+            }
+          }
         }
       );
 
