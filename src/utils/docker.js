@@ -313,7 +313,11 @@ class DockerUtils {
     args.push(containerId);
 
     const result = spawnSync('docker', args);
-    return result.status === 0;
+    if (result.status !== 0) {
+      const stderr = result.stderr ? result.stderr.toString().trim() : '';
+      throw new Error(`docker rm failed for ${containerId}: ${stderr || 'unknown error'}`);
+    }
+    return true;
   }
 
   // ============================================

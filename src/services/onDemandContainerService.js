@@ -256,7 +256,8 @@ class OnDemandContainerService {
     
     // Allocate a port
     const hostPort = await portManager.allocatePort();
-    
+
+    let createdContainerId = null;
     try {
       // Get project path
       const projectPath = this.getProjectPath(projectId, teamId);
@@ -264,10 +265,11 @@ class OnDemandContainerService {
 
       // Create and start container
       const container = await DockerUtils.createPoolContainer(containerType, containerName, hostPort);
-      
+      createdContainerId = container.containerId;
+
       // Copy project files to container
       await DockerUtils.assignContainerToProject(container.containerId, projectPath);
-      
+
       // Warmup the container
       await DockerUtils.warmupContainer(container.containerId, containerType);
 
@@ -322,6 +324,17 @@ class OnDemandContainerService {
     } catch (error) {
       // Release port on failure
       portManager.releasePort(hostPort);
+
+      // Clean up orphaned Docker container if it was created before the error
+      if (createdContainerId) {
+        try {
+          await DockerUtils.removeContainer(createdContainerId, true);
+          log.info(`Cleaned up orphaned container ${createdContainerId} after setup failure`);
+        } catch (cleanupErr) {
+          log.error(`Failed to clean up orphaned container ${createdContainerId}: ${cleanupErr.message}`);
+        }
+      }
+
       const message = error?.message || 'Failed to create container';
       log.error(`Failed to create container: ${message}`);
 
@@ -396,9 +409,21 @@ class OnDemandContainerService {
    */
   async removeContainer(projectId) {
     const mapping = await Models.containerMappings().findOne({ projectId });
-    
+
     if (!mapping) {
-      log.debug(`No container mapping for project ${projectId}`);
+      // Fallback: check the project document for a container reference (orphaned container case)
+      const project = await Models.projects().findOne({ projectId });
+      if (project?.container?.containerId) {
+        log.warn(`No mapping found for project ${projectId}, attempting removal via project document`);
+        try {
+          await DockerUtils.removeContainer(project.container.containerId, true);
+          log.info(`Removed orphaned container ${project.container.containerId} for project ${projectId}`);
+        } catch (err) {
+          log.error(`Failed to remove orphaned container for project ${projectId}: ${err.message}`);
+        }
+      } else {
+        log.debug(`No container mapping or reference for project ${projectId}`);
+      }
       return;
     }
 
