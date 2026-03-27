@@ -224,8 +224,14 @@ class DockerUtils {
     ]);
 
     execProcess.stdout.on('data', (data) => {
-      // PTY converts \n → \r\n; normalize back for the web terminal
-      const text = data.toString().replace(/\r\n/g, '\n');
+      // PTY converts \n → \r\n; normalize back for the web terminal.
+      // Also strip bracketed-paste-mode toggles (\x1b[?2004h/l) and
+      // character-set designations (\x1b(B etc.) that `script` injects and
+      // have no meaning in a web terminal — they show as garbage otherwise.
+      const text = data.toString()
+        .replace(/\r\n/g, '\n')
+        .replace(/\x1b\[\?2004[hl]/g, '')   // bracketed paste mode
+        .replace(/\x1b[()][A-Za-z0-9]/g, ''); // charset designation (e.g. ESC ( B)
       if (text) {
         onData({ type: 'stdout', data: text });
       }
