@@ -270,7 +270,7 @@ const containerConfig = {
   // Resource limits
   resourceLimits: {
     // Memory limit per container (in bytes)
-    memory: process.env.CONTAINER_MEMORY_LIMIT || '1024m',
+    memory: process.env.CONTAINER_MEMORY_LIMIT || '3g',
     
     // CPU limit (number of cores)
     cpus: process.env.CONTAINER_CPU_LIMIT || '1',
