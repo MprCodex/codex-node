@@ -18,18 +18,16 @@ const router = express.Router();
 router.use(authMiddleware);
 
 /**
- * Admin check middleware
- * In production, replace with proper admin role verification
+ * Admin check middleware.
+ * Requires req.user.role === 'admin'. Set the role directly in MongoDB
+ * (`db.users.updateOne({userId:'…'}, {$set:{role:'admin'}})`) — there is
+ * intentionally no API for self-promotion. Replaces the previous
+ * dev-allows-everyone / prod-locks-everyone-out logic (audit AUDIT-012).
  */
 const adminMiddleware = async (req, res, next) => {
-  // TODO: Implement proper admin role check from user model
-  // For now, allow all authenticated users (development only)
-  const isAdmin = process.env.NODE_ENV === 'development' || req.user?.isAdmin;
-  
-  if (!isAdmin && process.env.NODE_ENV === 'production') {
+  if (req.user?.role !== 'admin') {
     return res.status(403).json({ error: 'Admin access required' });
   }
-  
   next();
 };
 

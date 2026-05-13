@@ -7,9 +7,12 @@ const fs = require('fs').promises;
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const { Models } = require('../models');
+const { resolveProjectsBasePath } = require('../utils/projectPath');
 const { fileLogger: log } = require('../utils/logger');
 
-const PROJECTS_BASE_PATH = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
+// AUDIT-036 — single source of truth, derived once per process from
+// PROJECTS_DIR / PROJECTS_BASE_PATH / cwd in resolveProjectsBasePath().
+const PROJECTS_BASE_PATH = resolveProjectsBasePath();
 const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE_BYTES) || 10 * 1024 * 1024; // 10MB
 
 class FileService {
@@ -244,11 +247,11 @@ class FileService {
         { upsert: true, returnDocument: 'after' }
       );
 
-      // Update lock timestamp
+      // Update lock timestamp (AUDIT-028 — must match the TTL-indexed field).
       if (lock) {
         await Models.fileLocks().updateOne(
           { projectId, filename: safePath, lockedBy: String(userId) },
-          { $set: { lastActivity: new Date() } }
+          { $set: { timestamp: new Date() } }
         );
       }
 
@@ -291,11 +294,17 @@ class FileService {
 
     try {
       const stats = await fs.stat(fullPath);
-      
+      // Capture entry type up-front — used in the return value below.
+      // Was previously undeclared in this function (audit AUDIT-011), causing
+      // every successful delete to throw ReferenceError after the disk
+      // operation had already happened, which suppressed the file-deleted
+      // socket broadcast and left other users with stale trees.
+      const entryType = stats.isDirectory() ? 'directory' : 'file';
+
       if (stats.isDirectory()) {
         // Delete directory and all contents
         await fs.rm(fullPath, { recursive: true, force: true });
-        
+
         // Delete all files in this directory from DB
         const escapedPath = safePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         await Models.projectFiles().deleteMany({
@@ -310,7 +319,7 @@ class FileService {
         });
       } else {
         await fs.unlink(fullPath);
-        
+
         await Models.projectFiles().deleteOne({
           projectId,
           path: safePath
@@ -540,7 +549,7 @@ class FileService {
 
     // Sanitize the path
     const safePath = this.sanitizePath(filepath);
-    
+
     // Resolve full path
     const resolvedProjectDir = path.resolve(projectDir);
     const fullPath = path.resolve(resolvedProjectDir, safePath);
@@ -553,6 +562,13 @@ class FileService {
     // Check for null bytes
     if (/\0/.test(filepath)) {
       return { valid: false, error: 'Invalid file path: forbidden characters' };
+    }
+
+    // Reject shell metacharacters — these names later flow into `docker exec`
+    // mkdir/ls calls (audit AUDIT-009). Even though file IO itself is safe,
+    // letting these through gives attackers a shell-injection sink.
+    if (/[`$;&|<>"'\n\r\\]/.test(safePath)) {
+      return { valid: false, error: 'Invalid file path: shell metacharacters not allowed' };
     }
 
     return {

@@ -16,6 +16,7 @@ const DockerUtils = require('../utils/docker');
 const containerConfig = require('../config/containerConfig');
 const portManager = require('../utils/portManager');
 const { Models } = require('../models');
+const { resolveProjectsBasePath } = require('../utils/projectPath');
 const { containerLogger: log } = require('../utils/logger');
 
 class OnDemandContainerService {
@@ -535,9 +536,8 @@ class OnDemandContainerService {
   // ============================================
 
   getProjectPath(projectId, teamId) {
-    // Resolve to a writable, repo-local default unless overridden
-    const baseDir = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
-    return path.join(baseDir, teamId, projectId);
+    // AUDIT-036 — single resolver call shared with the rest of the codebase.
+    return path.join(resolveProjectsBasePath(), teamId, projectId);
   }
 
   async updateContainerStatus(containerId, status) {

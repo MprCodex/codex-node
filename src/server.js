@@ -23,6 +23,7 @@ const { aiRoutes } = require('./ai-modules');
 
 // Import container components (on-demand only)
 const resourceMonitor = require('./jobs/resourceMonitor');
+const containerIdleCheck = require('./jobs/containerIdleCheck');
 const onDemandContainerService = require('./services/onDemandContainerService');
 const containerService = require('./services/containerService');
 const DockerUtils = require('./utils/docker');
@@ -42,7 +43,9 @@ const {
 } = process.env;
 
 const JSON_BODY_LIMIT = REQUEST_BODY_LIMIT || '10mb';
-const ALLOW_ALL_ORIGINS = CORS_ALLOW_ALL !== 'false';
+// Default fail-closed: only allow * if CORS_ALLOW_ALL is *explicitly* 'true'.
+// Wildcard + credentials:true is a CSRF foothold — see audit AUDIT-007.
+const ALLOW_ALL_ORIGINS = CORS_ALLOW_ALL === 'true';
 const ALLOWED_ORIGINS = (CORS_ALLOWED_ORIGINS || '')
   .split(',')
   .map((origin) => origin.trim())
@@ -104,27 +107,43 @@ if (NODE_ENV !== 'production' || ENABLE_REQUEST_LOGGING === 'true') {
   app.use(requestLogger);
 }
 
-// Health check endpoint
-app.get('/health', async (req, res) => {
-  try {
-    const portStats = portManager.getStats();
-    const systemStats = await resourceMonitor.getSystemStats();
+// Public health endpoint — minimal payload only. AUDIT-031: previously
+// returned port-allocation stats and system-wide container counts, useful
+// for an attacker fingerprinting the deployment.
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
 
-    res.json({ 
-      status: 'ok', 
-      timestamp: new Date().toISOString(),
-      uptime: process.uptime(),
-      ports: portStats,
-      system: systemStats
+// Detailed health, behind admin auth. Mounted later (after authMiddleware
+// is in scope) — see /api/admin/health below.
+app.get('/api/admin/health', async (req, res, next) => {
+  // Inline auth so we don't restructure import order.
+  try {
+    const { authMiddleware } = require('./middleware/auth');
+    return authMiddleware(req, res, async () => {
+      if (req.user?.role !== 'admin') {
+        return res.status(403).json({ error: 'Admin access required' });
+      }
+      try {
+        const portStats = portManager.getStats();
+        const systemStats = await resourceMonitor.getSystemStats();
+        res.json({
+          status: 'ok',
+          timestamp: new Date().toISOString(),
+          uptime: process.uptime(),
+          ports: portStats,
+          system: systemStats
+        });
+      } catch (error) {
+        res.json({
+          status: 'ok',
+          timestamp: new Date().toISOString(),
+          uptime: process.uptime(),
+          error: error.message
+        });
+      }
     });
-  } catch (error) {
-    res.json({
-      status: 'ok',
-      timestamp: new Date().toISOString(),
-      uptime: process.uptime(),
-      error: error.message
-    });
-  }
+  } catch (e) { next(e); }
 });
 
 // API Routes
@@ -197,6 +216,12 @@ const startServer = async () => {
     resourceMonitor.start();
     log.success('Resource monitor started');
 
+    // AUDIT-027: start the idle checker so on-demand containers actually
+    // pause/stop when nobody is using them. Previously it was exported but
+    // never invoked, so containers ran forever.
+    containerIdleCheck.start();
+    log.success('Container idle checker started');
+
     // Initialize terminal service indexes
     await terminalService.initializeIndexes();
     await resourceMonitor.initializeIndexes();
@@ -223,6 +248,8 @@ const gracefulShutdown = async (signal) => {
   // Stop background jobs
   resourceMonitor.stop();
   log.success('Resource monitor stopped');
+  containerIdleCheck.stop();
+  log.success('Container idle checker stopped');
 
   // Cleanup terminal sessions
   terminalService.cleanup();

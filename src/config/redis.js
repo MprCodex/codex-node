@@ -302,7 +302,14 @@ const publish = async (channel, message) => {
  */
 const acquireLock = async (lockKey, lockValue, ttlSeconds = 30) => {
   const client = getRedis();
-  if (!client) return true; // If no Redis, allow operation (single server mode)
+  if (!client) {
+    // AUDIT-026: fail CLOSED. The previous fail-open behavior could silently
+    // permit double-spend / duplicate-action bugs the moment Redis was down.
+    // If you genuinely want single-server mode without locking, use a separate
+    // helper (e.g. `tryLock` or just don't call this).
+    log.warn(`acquireLock(${lockKey}) — Redis unavailable, refusing to grant lock`);
+    return false;
+  }
 
   const result = await client.set(lockKey, lockValue, { nx: true, ex: ttlSeconds });
   return result === 'OK';

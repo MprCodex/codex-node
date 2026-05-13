@@ -26,8 +26,9 @@ function resolveWorkingDir(currentDir, targetDir) {
     ? path.posix.normalize(targetDir)
     : path.posix.normalize(path.posix.join(currentDir || base, targetDir));
 
-  // Prevent escaping the workspace root
-  if (!resolved.startsWith(base)) {
+  // Prevent escaping the workspace root. Use exact-or-slash-prefix match —
+  // plain startsWith(base) lets `/workspace2` slip through (audit AUDIT-013).
+  if (resolved !== base && !resolved.startsWith(`${base}/`)) {
     return base;
   }
 

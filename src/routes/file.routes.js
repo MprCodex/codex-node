@@ -5,6 +5,7 @@ const { body, query, validationResult } = require('express-validator');
 const { authMiddleware } = require('../middleware/auth');
 const { verifyProjectAccess } = require('../middleware/teamAuth');
 const { Models } = require('../models');
+const { resolveProjectsBasePath } = require('../utils/projectPath');
 const { fileLogger: log } = require('../utils/logger');
 const containerService = require('../services/containerService');
 const fileService = require('../services/fileService');
@@ -18,7 +19,8 @@ router.use(authMiddleware);
 // Constants
 // ============================================
 
-const PROJECTS_BASE_PATH = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
+// AUDIT-036 — derive once via the shared resolver.
+const PROJECTS_BASE_PATH = resolveProjectsBasePath();
 const MAX_FILE_SIZE_BYTES = parseInt(process.env.MAX_FILE_SIZE_BYTES) || 10 * 1024 * 1024; // 10 MB
 const MAX_TREE_DEPTH = parseInt(process.env.MAX_TREE_DEPTH) || 15;
 const IGNORED_DIRS = ['node_modules', '.git', 'dist', 'build', '.next', '__pycache__', 'venv', '.venv', 'env'];
@@ -66,6 +68,12 @@ function validateFilePath(projectId, filepath) {
   // Additional checks for dangerous patterns
   if (/\0/.test(filepath)) {
     return { valid: false, error: 'Invalid file path: forbidden pattern' };
+  }
+
+  // Reject shell metacharacters — paths flow into `docker exec` mkdir/ls
+  // (audit AUDIT-009).
+  if (/[`$;&|<>"'\n\r\\]/.test(normalizedPath)) {
+    return { valid: false, error: 'Invalid file path: shell metacharacters not allowed' };
   }
 
   return {
@@ -250,11 +258,14 @@ router.post('/:projectId/write', verifyProjectAccess, [
     // Write file
     await fs.writeFile(pathResult.fullPath, content, 'utf-8');
 
-    // Update lock timestamp if lock exists
+    // Update lock timestamp if lock exists.
+    // AUDIT-028: refresh `timestamp` (the field the TTL index targets), not
+    // `lastActivity` — otherwise active editors silently lost their lock
+    // exactly 1 hour after acquisition.
     if (hasLock) {
       await Models.fileLocks().updateOne(
         { projectId: project.projectId, filename: pathResult.safePath, lockedBy: String(userId) },
-        { $set: { lastActivity: new Date() } }
+        { $set: { timestamp: new Date() } }
       );
     }
 

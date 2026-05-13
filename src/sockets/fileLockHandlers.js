@@ -280,28 +280,42 @@ function registerFileLockHandlers(io, socket) {
         return socket.emit('error', { message: 'Not in a project' });
       }
 
-      // Check if file is locked
-      const existingLock = await Models.fileLocks().findOne({
-        teamId,
-        projectId,
-        filename
-      });
-
-      if (existingLock && existingLock.lockedBy !== socket.userId) {
-        // Locked by another user
-        return socket.emit('error', { message: 'File is locked by another user' });
+      // Atomic acquire-or-verify (audit AUDIT-015).
+      // Two users editing the same unlocked file used to race here:
+      //   1. both findOne → both see no lock
+      //   2. both insertOne → second fails the unique index, but the broadcast
+      //      already fired; debouncedFileSave's last-writer-wins silently
+      //      overwrote one user's content.
+      // Use the unique index as the source of truth: try to upsert a lock for
+      // *this* user only when no lock exists. If the upsert doesn't insert,
+      // re-fetch and confirm we already own it.
+      let lockOwned = false;
+      try {
+        const result = await Models.fileLocks().updateOne(
+          { teamId, projectId, filename },
+          {
+            $setOnInsert: {
+              teamId,
+              projectId,
+              filename,
+              lockedBy: socket.userId,
+              socketId: socket.id,
+              timestamp: new Date()
+            }
+          },
+          { upsert: true }
+        );
+        lockOwned = result.upsertedCount > 0;
+      } catch (e) {
+        // Concurrent insert lost the unique-index race — fall through to verify.
+        lockOwned = false;
       }
 
-      // Auto-acquire lock if not locked
-      if (!existingLock) {
-        await Models.fileLocks().insertOne({
-          teamId,
-          projectId,
-          filename,
-          lockedBy: socket.userId,
-          socketId: socket.id,
-          timestamp: new Date()
-        });
+      if (!lockOwned) {
+        const existingLock = await Models.fileLocks().findOne({ teamId, projectId, filename });
+        if (!existingLock || existingLock.lockedBy !== socket.userId) {
+          return socket.emit('error', { message: 'File is locked by another user' });
+        }
       }
 
       // Broadcast to other users in the room (except sender)

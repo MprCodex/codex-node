@@ -17,6 +17,7 @@
 const { streamCompletion } = require('../completion/completion-service');
 const { explainCode } = require('../explanation/explanation-service');
 const { streamErrorAnalysis } = require('../error-detective/error-detective-service');
+const { authorizeProject } = require('../../sockets/socketAuth');
 const { createLogger } = require('../../utils/logger');
 
 const log = createLogger('AI:Socket');
@@ -138,18 +139,19 @@ function registerAIHandlers(io, socket) {
     if (existingDebug) existingDebug.cancelled = true;
     activeTokens.set(debugKey, cancelToken);
 
-    // Get container ID from project for live filesystem access
+    // Get container ID from project for live filesystem access.
+    // AUTHZ — verify the caller is a member of the project's team before
+    // touching the container; ai-debug-error otherwise leaks workspace listings.
     let containerId = null;
     const effectiveProjectId = projectId || socket.projectId;
     if (effectiveProjectId) {
-      try {
-        const { Models } = require('../../models');
-        const project = await Models.projects().findOne({ projectId: effectiveProjectId });
-        if (project?.container?.containerId && project?.container?.status === 'running') {
-          containerId = project.container.containerId;
-        }
-      } catch (err) {
-        log.warn(`Failed to get container ID: ${err.message}`);
+      const ctx = await authorizeProject(socket, effectiveProjectId);
+      if (!ctx) {
+        socket.emit('ai-error-fix', { requestId, chunk: '', isFinal: true, error: 'Forbidden' });
+        return;
+      }
+      if (ctx.project.container?.containerId && ctx.project.container?.status === 'running') {
+        containerId = ctx.project.container.containerId;
       }
     }
 

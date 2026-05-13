@@ -88,27 +88,25 @@ class ContainerIdleCheck {
   async findIdleContainers() {
     const idleThreshold = new Date(Date.now() - this.idleTimeout);
     const pauseThreshold = new Date(Date.now() - this.pauseTimeout);
-    
-    // IMPORTANT: Skip containers that are permanently assigned to projects
-    // Only process temporary pool containers (projectId is null or temporary)
-    // In on-demand mode, ALL containers have projectId, so this will return empty arrays
-    // which means project containers will never be auto-paused/stopped
-    const permanentProjectFilter = { projectId: { $exists: false } };
-    
-    // Find active containers that are idle (only temporary/pool containers)
+
+    // AUDIT-027: previously this filtered to projectId:null containers only,
+    // which made the entire job a no-op in on-demand mode (where every
+    // container has a projectId). We now process ALL containers; the
+    // active-session check inside `filterByActiveSessions` is the gate that
+    // prevents pausing a project someone is actively in.
+
+    // Find active containers that are idle.
     const idleActive = await Models.containerMappings().find({
       status: 'active',
-      lastActivity: { $lt: idleThreshold },
-      ...permanentProjectFilter
+      lastActivity: { $lt: idleThreshold }
     }).toArray();
-    
-    // Find paused containers that have been paused too long (only temporary/pool containers)
+
+    // Find paused containers that have been paused too long.
     const idlePaused = await Models.containerMappings().find({
       status: 'paused',
-      lastActivity: { $lt: pauseThreshold },
-      ...permanentProjectFilter
+      lastActivity: { $lt: pauseThreshold }
     }).toArray();
-    
+
     return {
       activeIdle: idleActive,
       pausedIdle: idlePaused

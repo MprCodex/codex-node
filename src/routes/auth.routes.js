@@ -4,15 +4,22 @@ const { v4: uuidv4 } = require('uuid');
 const { body, validationResult } = require('express-validator');
 const { Models } = require('../models');
 const { generateToken, authMiddleware } = require('../middleware/auth');
+const { rateLimit } = require('../middleware/rateLimit');
 const { authLogger: log } = require('../utils/logger');
 
 const router = express.Router();
+
+// AUDIT-018 — brute-force / enumeration limits.
+// Keyed on IP for now; once login is wrapped in a CSRF-protected session
+// token, swap to a username+IP composite key.
+const loginLimiter    = rateLimit({ windowMs: 60_000, max: 10, label: 'login' });
+const registerLimiter = rateLimit({ windowMs: 60_000, max:  5, label: 'register' });
 
 /**
  * POST /api/auth/register
  * Register a new user
  */
-router.post('/register', [
+router.post('/register', registerLimiter, [
   body('email').isEmail().normalizeEmail(),
   body('username').trim().isLength({ min: 3, max: 30 }),
   body('password').isLength({ min: 6 })
@@ -75,7 +82,7 @@ router.post('/register', [
  * POST /api/auth/login
  * Login user
  */
-router.post('/login', [
+router.post('/login', loginLimiter, [
   body('email').isEmail().normalizeEmail(),
   body('password').notEmpty()
 ], async (req, res) => {
@@ -90,14 +97,15 @@ router.post('/login', [
     // Find user
     const user = await Models.users().findOne({ email });
 
-    if (!user) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
+    // Always run bcrypt against either the real hash or a fixed dummy hash
+    // (audit AUDIT-016) so that response timing doesn't leak which emails are
+    // registered. The dummy is a real bcrypt output of "*" with cost 10 so it
+    // can never match a real password.
+    const DUMMY_HASH = '$2a$10$Cw7aVm4Bh1KhQp3GRqM6PuXKTAeMSFqo0bNb5O1k9B0qQdK0kqU3K';
+    const passwordHash = user ? user.passwordHash : DUMMY_HASH;
+    const bcryptOk = await bcrypt.compare(password, passwordHash);
 
-    // Verify password
-    const isValidPassword = await bcrypt.compare(password, user.passwordHash);
-
-    if (!isValidPassword) {
+    if (!user || !bcryptOk) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 

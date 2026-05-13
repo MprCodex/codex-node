@@ -11,6 +11,7 @@ const path = require('path');
 const DockerUtils = require('../utils/docker');
 const containerConfig = require('../config/containerConfig');
 const { Models } = require('../models');
+const { resolveProjectsBasePath } = require('../utils/projectPath');
 
 // Lazy-load on-demand service to avoid circular dependency
 let _onDemandService = null;
@@ -166,8 +167,8 @@ class ContainerService {
    * @returns {string} Project path
    */
   getProjectPath(projectId, teamId) {
-    const baseDir = path.resolve(process.env.PROJECTS_DIR || process.env.PROJECTS_BASE_PATH || path.join(process.cwd(), 'projects'));
-    return path.join(baseDir, teamId, projectId);
+    // AUDIT-036 — use the shared resolver instead of recomputing.
+    return path.join(resolveProjectsBasePath(), teamId, projectId);
   }
 
   /**

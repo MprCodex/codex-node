@@ -88,15 +88,18 @@ async function getContainerDirectoryListing(containerId, cwd) {
   if (!containerId || !cwd) return { files: [], dirs: [] };
 
   try {
-    // Get directory listing with file types
-    const result = await DockerUtils.execInContainer(
+    // Get directory listing with file types.
+    // Argv form — no shell, so an attacker-controlled `cwd` cannot break out
+    // of the ls argument list (audit AUDIT-009 / AUDIT-013).
+    const result = await DockerUtils.execArgvInContainer(
       containerId,
-      `ls -la "${cwd}" 2>/dev/null | tail -n +2`
+      ['ls', '-la', cwd]
     );
 
     if (!result.stdout) return { files: [], dirs: [] };
 
-    const lines = result.stdout.trim().split('\n').filter(Boolean);
+    // Drop the totals line that `ls -la` prints first.
+    const lines = result.stdout.trim().split('\n').filter(Boolean).slice(1);
     const files = [];
     const dirs = [];
 

@@ -21,6 +21,20 @@ const { socketLogger: log } = require('../utils/logger');
 const voiceParticipants = new Map();
 
 /**
+ * Verify that this socket and the target socket are both in the same voice
+ * room before relaying any WebRTC signaling. Without this check, any
+ * authenticated user can spam unsolicited offers to any other connected user
+ * (audit AUDIT-008).
+ */
+function canSignal(io, fromSocket, targetSocketId) {
+  const room = fromSocket.voiceRoom;
+  if (!room) return false;
+  const target = io.sockets.sockets.get(targetSocketId);
+  if (!target) return false;
+  return target.rooms.has(room);
+}
+
+/**
  * Get voice room name from project room
  * @param {string} projectRoom - The project room identifier (teamId-projectId)
  * @returns {string} Voice room identifier
@@ -224,14 +238,19 @@ function registerVoiceChatHandlers(io, socket) {
   socket.on('voice-offer', async (data) => {
     try {
       const { targetSocketId, offer } = data;
-      
+
       if (!targetSocketId || !offer) {
         log.warn(`voice-offer: Invalid data from ${socket.username}`);
         return;
       }
-      
+
+      if (!canSignal(io, socket, targetSocketId)) {
+        log.warn(`voice-offer: ${socket.username} tried to signal ${targetSocketId} outside their voice room`);
+        return;
+      }
+
       log.debug(`[Voice] ${socket.username} sending offer to ${targetSocketId}`);
-      
+
       // Relay offer to target peer
       io.to(targetSocketId).emit('voice-offer', {
         fromSocketId: socket.id,
@@ -252,14 +271,19 @@ function registerVoiceChatHandlers(io, socket) {
   socket.on('voice-answer', async (data) => {
     try {
       const { targetSocketId, answer } = data;
-      
+
       if (!targetSocketId || !answer) {
         log.warn(`voice-answer: Invalid data from ${socket.username}`);
         return;
       }
-      
+
+      if (!canSignal(io, socket, targetSocketId)) {
+        log.warn(`voice-answer: ${socket.username} tried to signal ${targetSocketId} outside their voice room`);
+        return;
+      }
+
       log.debug(`[Voice] ${socket.username} sending answer to ${targetSocketId}`);
-      
+
       // Relay answer to target peer
       io.to(targetSocketId).emit('voice-answer', {
         fromSocketId: socket.id,
@@ -280,12 +304,17 @@ function registerVoiceChatHandlers(io, socket) {
   socket.on('voice-ice-candidate', async (data) => {
     try {
       const { targetSocketId, candidate } = data;
-      
+
       if (!targetSocketId) {
         log.warn(`voice-ice-candidate: No target specified from ${socket.username}`);
         return;
       }
-      
+
+      if (!canSignal(io, socket, targetSocketId)) {
+        // Silently drop — ICE chatter is high-volume; don't log on every spam attempt.
+        return;
+      }
+
       // Relay ICE candidate to target peer
       io.to(targetSocketId).emit('voice-ice-candidate', {
         fromSocketId: socket.id,

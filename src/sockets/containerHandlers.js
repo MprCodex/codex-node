@@ -1,4 +1,5 @@
 const containerService = require('../services/containerService');
+const { authorizeProject } = require('./socketAuth');
 const { socketLogger: log } = require('../utils/logger');
 
 /**
@@ -15,6 +16,10 @@ function registerContainerHandlers(io, socket) {
       if (!projectId) {
         return socket.emit('error', { message: 'Project ID required' });
       }
+
+      // AUTHZ — sockets bypass HTTP middleware; check team membership inline.
+      const ctx = await authorizeProject(socket, projectId);
+      if (!ctx) return socket.emit('container-error', { projectId, error: 'Forbidden' });
 
       socket.emit('container-logs', {
         timestamp: new Date(),
@@ -69,6 +74,9 @@ function registerContainerHandlers(io, socket) {
         return socket.emit('error', { message: 'Project ID required' });
       }
 
+      const ctx = await authorizeProject(socket, projectId);
+      if (!ctx) return socket.emit('container-error', { projectId, error: 'Forbidden' });
+
       socket.emit('container-logs', {
         timestamp: new Date(),
         level: 'info',
@@ -117,6 +125,9 @@ function registerContainerHandlers(io, socket) {
         return socket.emit('error', { message: 'Project ID required' });
       }
 
+      const ctx = await authorizeProject(socket, projectId);
+      if (!ctx) return socket.emit('container-error', { projectId, error: 'Forbidden' });
+
       const containerDetails = await containerService.getProjectContainer(projectId);
 
       if (containerDetails) {
@@ -154,6 +165,9 @@ function registerContainerHandlers(io, socket) {
       if (!projectId || !command) {
         return socket.emit('error', { message: 'Project ID and command required' });
       }
+
+      const ctx = await authorizeProject(socket, projectId);
+      if (!ctx) return socket.emit('container-error', { projectId, error: 'Forbidden' });
 
       const result = await containerService.execInContainer(projectId, command);
 

@@ -139,11 +139,20 @@ router.post('/:teamId/members', verifyTeamAdmin, [
     const { teamId } = req.params;
     const { userEmail, role = 'member' } = req.body;
 
-    // Find user by email
+    // Find user by email.
+    // AUDIT-017: do not return a distinct 404 for unknown emails — that
+    // turns this endpoint into a user-enumeration oracle. Treat unknown
+    // email as a successful no-op (returning a consistent shape). When real
+    // invitations are added, this is where you'd persist an `invites` row
+    // keyed on the email so the user can claim it on signup.
     const user = await Models.users().findOne({ email: userEmail });
 
     if (!user) {
-      return res.status(404).json({ error: 'User not found' });
+      log.info(`add-member: ignoring add for unregistered email (no enumeration leak)`);
+      return res.json({
+        message: 'Invitation processed',
+        member: null
+      });
     }
 
     // Check if already a member

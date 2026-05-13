@@ -217,9 +217,13 @@ router.get('/:projectId', verifyProjectAccess, async (req, res) => {
  * Update project (requires project access)
  */
 router.patch('/:projectId', verifyProjectAccess, [
-  body('name').optional().trim().isLength({ min: 1 }),
-  body('status').optional().isString(),
-  body('notes').optional().isString()
+  body('name').optional().trim().isLength({ min: 1, max: 100 }),
+  // AUDIT-024: status was an unconstrained string. Restrict to the actual
+  // states the system uses; arbitrary values broke downstream UI checks.
+  body('status').optional().isIn(['running', 'paused', 'stopped', 'creating', 'error']),
+  // Cap notes length to a sane bound (50 KB). Markdown is rendered via MDX
+  // on the frontend; oversized payloads are pure DoS surface.
+  body('notes').optional().isString().isLength({ max: 50_000 })
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -283,12 +287,19 @@ router.delete('/:projectId', verifyProjectAccess, async (req, res) => {
     try {
       // Delete file records
       await Models.getDB().collection('files').deleteMany({ projectId: project.projectId });
+      // Delete project files indexed by fileService
+      await Models.projectFiles().deleteMany({ projectId: project.projectId });
       // Delete command history
       await Models.getDB().collection('commandHistory').deleteMany({ projectId: project.projectId });
       // Delete container events
       await Models.getDB().collection('containerEvents').deleteMany({ projectId: project.projectId });
       // Delete resource stats
       await Models.getDB().collection('resourceStats').deleteMany({ projectId: project.projectId });
+      // AUDIT-025: also wipe fileLocks and sessions referencing the project,
+      // otherwise these orphan rows linger until their TTL (1h / 24h) and
+      // confuse the idle-check job.
+      await Models.fileLocks().deleteMany({ projectId: project.projectId });
+      await Models.sessions().deleteMany({ projectId: project.projectId });
     } catch (cleanupError) {
       log.error(`Error cleaning up project data: ${cleanupError.message}`);
     }

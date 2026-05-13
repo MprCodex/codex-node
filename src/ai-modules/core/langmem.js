@@ -52,11 +52,27 @@ async function ensureDataDir() {
 }
 
 /**
+ * Strict UUID v1-v5 pattern. langmem stores one JSON file per project keyed
+ * on the projectId, and the value flows into `path.join` — without this
+ * guard, an attacker can supply `../../../etc/foo` and write outside DATA_DIR
+ * (audit AUDIT-010).
+ */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isValidProjectId(projectId) {
+  return typeof projectId === 'string' && UUID_RE.test(projectId);
+}
+
+/**
  * Get the path to a project's context file.
+ * Throws if projectId is not a UUID — defense in depth against caller bugs.
  * @param {string} projectId
  * @returns {string}
  */
 function getContextPath(projectId) {
+  if (!isValidProjectId(projectId)) {
+    throw new Error(`langmem: invalid projectId (expected UUID): ${projectId}`);
+  }
   return path.join(DATA_DIR, `${projectId}.json`);
 }
 
@@ -66,7 +82,7 @@ function getContextPath(projectId) {
  * @returns {Promise<object>} Project context
  */
 async function loadContext(projectId) {
-  if (!projectId) return createEmptyContext();
+  if (!isValidProjectId(projectId)) return createEmptyContext();
 
   await ensureDataDir();
   const contextPath = getContextPath(projectId);
@@ -99,7 +115,7 @@ async function loadContext(projectId) {
  * @param {object} context
  */
 async function saveContext(projectId, context) {
-  if (!projectId) return;
+  if (!isValidProjectId(projectId)) return;
 
   await ensureDataDir();
   const contextPath = getContextPath(projectId);

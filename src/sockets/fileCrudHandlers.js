@@ -1,6 +1,7 @@
 const { Models } = require('../models');
 const DockerUtils = require('../utils/docker');
 const fileService = require('../services/fileService');
+const { authorizeProject } = require('./socketAuth');
 const { socketLogger: log } = require('../utils/logger');
 
 /**
@@ -28,8 +29,12 @@ function registerFileCrudHandlers(io, socket) {
           if (type === 'file') {
             await DockerUtils.syncFileToContainer(project.container.containerId, projectId, teamId, filePath);
           } else {
-            // For directories, create in container
-            await DockerUtils.execInContainer(project.container.containerId, `mkdir -p "/workspace/${filePath}"`);
+            // For directories, create in container.
+            // Argv form — no shell interpretation of filePath (AUDIT-009).
+            await DockerUtils.execArgvInContainer(
+              project.container.containerId,
+              ['mkdir', '-p', `/workspace/${filePath}`]
+            );
           }
           log.debug(`Synced new ${type} to container: ${filePath}`);
         } catch (syncError) {
@@ -272,6 +277,12 @@ function registerFileCrudHandlers(io, socket) {
 
       if (!projectId) {
         return socket.emit('error', { message: 'Project ID required' });
+      }
+
+      // AUTHZ — get-file-tree accepts a payload projectId, so re-check here.
+      const ctx = await authorizeProject(socket, projectId);
+      if (!ctx) {
+        return socket.emit('file-error', { operation: 'tree', message: 'Forbidden' });
       }
 
       const tree = await fileService.getFileTree(projectId);

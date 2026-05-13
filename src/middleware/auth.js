@@ -31,7 +31,11 @@ const authMiddleware = async (req, res, next) => {
     req.user = {
       userId: user.userId,
       email: user.email,
-      username: user.username
+      username: user.username,
+      // Default everyone to plain 'user'. Promote admins by setting `role:'admin'`
+      // directly in the DB (no API to do this — by design). Used by
+      // routes/container.routes.js admin gate.
+      role: user.role || 'user'
     };
 
     next();

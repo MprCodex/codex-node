@@ -40,8 +40,15 @@ const errorHandler = (err, req, res, next) => {
     ...(error.details && { details: error.details })
   };
 
-  // Include stack trace in development
-  if (process.env.NODE_ENV === 'development' && err.stack) {
+  // Include stack trace ONLY when explicitly opted in.
+  // AUDIT-023: previous default leaked stacks in development, but the .env
+  // doesn't set NODE_ENV → undefined → development → leak by default.
+  // Now requires both: dev mode AND `LEAK_STACK_TO_CLIENT=true`.
+  if (
+    process.env.NODE_ENV === 'development' &&
+    process.env.LEAK_STACK_TO_CLIENT === 'true' &&
+    err.stack
+  ) {
     response.stack = err.stack;
   }
 

@@ -167,6 +167,28 @@ class DockerUtils {
   }
 
   /**
+   * Run an argv-form command inside a container without invoking a shell.
+   * Use this whenever the arguments come from untrusted data (filenames,
+   * user paths, etc.) — avoids the injection sinks called out in AUDIT-009.
+   *
+   * Example: <code>execArgvInContainer(id, ['mkdir', '-p', userPath])</code>
+   *
+   * @param {string} containerId
+   * @param {string[]} argv      The full argv to run inside the container.
+   * @returns {Promise<{code:number, stdout:string, stderr:string}>}
+   */
+  static async execArgvInContainer(containerId, argv) {
+    return new Promise((resolve) => {
+      const execProcess = spawn('docker', ['exec', containerId, ...argv]);
+      let stdout = '';
+      let stderr = '';
+      execProcess.stdout.on('data', (d) => { stdout += d.toString(); });
+      execProcess.stderr.on('data', (d) => { stderr += d.toString(); });
+      execProcess.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+  }
+
+  /**
    * Execute command in container (buffered — waits for completion)
    */
   static async execInContainer(containerId, command) {
@@ -450,11 +472,19 @@ class DockerUtils {
       copyProcess.stderr.on('data', (data) => { stderr += data.toString(); });
 
       copyProcess.on('close', (code) => {
-        if (code !== 0 && stderr && !stderr.includes('No such container')) {
-          log.warn(`Sync from container warning: ${stderr}`);
+        // AUDIT-040: previously resolved on every close regardless of exit
+        // code, which silently let stale local files appear in the file tree.
+        // Tolerate "No such container" (target may have been removed) but
+        // surface every other failure to the caller.
+        if (code === 0) {
+          log.debug(`Container ${containerId} synced to ${projectPath}`);
+          return resolve();
         }
-        log.debug(`Container ${containerId} synced to ${projectPath}`);
-        resolve();
+        if (stderr.includes('No such container')) {
+          log.debug(`syncContainerToHost: container ${containerId} gone — treating as success`);
+          return resolve();
+        }
+        return reject(new Error(`docker cp failed (code ${code}): ${stderr.trim() || 'no stderr'}`));
       });
 
       copyProcess.on('error', (error) => {
@@ -524,10 +554,11 @@ class DockerUtils {
         const hostFilePath = path.join(projectDir, normalizedPath);
         const containerPath = `/workspace/${normalizedPath}`;
         
-        // Create parent directory in container if needed
+        // Create parent directory in container if needed.
+        // Argv form — no shell, no metacharacter interpretation (AUDIT-009).
         const containerDir = path.dirname(containerPath);
         if (containerDir !== '/workspace') {
-          await this.execInContainer(containerId, `mkdir -p "${containerDir}"`);
+          await this.execArgvInContainer(containerId, ['mkdir', '-p', containerDir]);
         }
         
         // Copy file to container
