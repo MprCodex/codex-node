@@ -1,533 +1,140 @@
-# Collaborative AI-Enabled Coding Platform - Backend
+<div align="center">
 
-A real-time collaborative coding platform backend with Docker-based code execution, file locking, and team management.
+# CodeX — Backend
 
-## Features
+### Real-time collaborative coding platform with per-project Docker sandboxes
 
-- 🚀 **Project Initialization**: Create projects from templates (Next.js, React, Vue, Python, Flask, Express)
-- 🐳 **Docker Integration**: Isolated, persistent container execution per project
-- 🏊 **Container Pool**: Pre-warmed containers for instant project startup
-- 🔄 **Container Lifecycle**: Automatic pause/resume based on activity
-- 🔒 **File Locking**: Team-based file locking to prevent concurrent edits
-- ⚡ **Real-Time Collaboration**: WebSocket-based live editing and terminal streaming
-- 👥 **Team Management**: Multi-user teams with role-based access control
-- 🔐 **JWT Authentication**: Secure user authentication and authorization
-- 💾 **MongoDB Storage**: Persistent storage for users, teams, projects, and sessions
+A distributed backend that lets teams write, run, and preview real code **together** —
+each project isolated in its own on-demand Docker container, synchronized live over WebSockets.
+
+`Node.js` · `Express` · `Socket.io` · `MongoDB` · `Redis` · `Docker Engine API` · `JWT` · `Groq LLM`
+
+</div>
+
+---
+
+## The Problem
+
+A browser-based IDE where multiple people edit and execute code together runs headfirst into
+four hard problems that don't exist in a normal web app:
+
+1. **Isolation & security** — every project needs a real runtime (Python, Node, Next.js, Go, Java, …)
+   with arbitrary user code executing inside it. One tenant's `while(true)` or `rm -rf` must never
+   touch another's, or the host.
+2. **Concurrency** — several developers editing the same files at the same time will corrupt each
+   other's work unless writes are coordinated.
+3. **Resource economics** — a fresh container per request takes 10–30s to boot; keeping every
+   container running forever burns memory. Neither extreme is viable.
+4. **State across a network boundary** — the editor lives in the browser, the code runs in a
+   container on the server, and the two must stay byte-for-byte in sync in real time.
+
+## The Solution
+
+CodeX gives **every project its own sandboxed Docker container**, provisioned **on demand** the
+first time the project is opened and reused across sessions. A WebSocket layer keeps every
+connected teammate's editor, terminal, and file tree in sync, while **pessimistic file locking**
+prevents two people from writing the same file at once. Idle containers are **paused** (frozen in
+memory, instant resume) and eventually **stopped** to reclaim resources — a lifecycle state machine
+that trades a few hundred milliseconds for a large drop in idle cost.
+
+The backend talks to the **host Docker daemon directly** (via the mounted socket), building and
+launching sibling containers itself — no orchestration platform required — which makes the whole
+system a self-contained demonstration of container orchestration from first principles.
+
+---
+
+## Architecture
+
+```
+        Browser (Next.js + Monaco)
+        │  REST (auth, CRUD)        │  WebSocket (edits, terminal, presence)
+        ▼                           ▼
+┌─────────────────────────────────────────────────────────────┐
+│  Express API  +  Socket.io server        (JWT-authenticated) │
+│  auth · teams · projects · files · containers · AI           │
+├─────────────────────────────────────────────────────────────┤
+│  Service layer                                               │
+│  ContainerService ─┬─ OnDemandContainerService (default)     │
+│                    └─ Pool manager (opt-in, pre-warmed)      │
+│  FileService · TerminalService · AI modules (Groq)           │
+├───────────────┬───────────────────────────┬─────────────────┤
+│  MongoDB      │  Redis (Upstash REST)      │  Host Docker    │
+│  users/teams  │  cache · locks · rate-limit│  daemon         │
+│  projects     │                            │  ┌───────────┐  │
+│  fileLocks(TTL)│                           │  │ per-proj  │  │
+│  sessions     │                            │  │ container │  │
+│  containerMaps│                            │  │ :port     │  │
+└───────────────┴───────────────────────────┴──┴───────────┴──┘
+```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full component breakdown and data-flow diagrams,
+and [run.md](run.md) for one-command local startup.
+
+---
+
+## Concepts & Engineering Demonstrated
+
+This backend was deliberately built to cover the full stack of a modern distributed system:
+
+| Domain | What's implemented |
+|---|---|
+| **Container orchestration** | Programmatic control of the host Docker Engine — build, run, exec, pause, stop, remove — for 15+ language runtimes, without Kubernetes or a cloud provider. |
+| **Container lifecycle** | On-demand provisioning + a pause → stop → remove state machine driven by activity, balancing startup latency against idle memory. |
+| **Real-time systems** | Socket.io rooms scoped per `team:project`; live file edits, terminal streaming, user presence, and cursor broadcast. |
+| **Concurrency control** | Pessimistic, TTL-expiring file locks (MongoDB TTL indexes) so a disconnected user can never deadlock a file. |
+| **Race-safe resource allocation** | Dynamic host-port allocation using an atomic TCP-bind probe (`net.createServer`) instead of shelling out — correct under concurrent container creation. |
+| **Auth & security** | JWT over both HTTP headers and the WebSocket handshake, bcrypt password hashing, Helmet headers, CORS allow-listing, request rate limiting, and path-traversal-safe file I/O. |
+| **Caching & distributed state** | Redis (via the Upstash REST client) for caching, locks, and rate-limit counters — runs against a local Upstash-compatible proxy in dev, a managed instance in prod, with zero code change. |
+| **Background workers** | Resource monitor and idle-checker jobs decoupled from the request path. |
+| **AI integration** | Groq-powered code completion, an "error detective," inline explanation, and a lightweight long-term memory module — cleanly isolated under `src/ai-modules`. |
+| **Ops & DX** | Multi-stage Docker build, `tini` init + health checks, a single-command Compose stack (Mongo + Redis + SRH proxy + image builder + API), and a custom async-safe, module-tagged logger. |
+
+---
 
 ## Tech Stack
 
-- **Runtime**: Node.js 18+
-- **Framework**: Express.js
-- **Database**: MongoDB
-- **Real-time**: Socket.io
-- **Containers**: Docker
-- **Authentication**: JWT
+- **Runtime / API:** Node.js 18+, Express, Socket.io
+- **Data:** MongoDB (native driver, indexed collections + TTL), Redis via `@upstash/redis`
+- **Execution:** Docker Engine, 15+ pre-built language images (Python, Node, Next.js, React, Go, Java, C/C++, C#, Kotlin, PHP, Ruby, Django, Angular, HTML/CSS …)
+- **Auth & security:** jsonwebtoken, bcryptjs, Helmet, express-validator
+- **AI:** Groq SDK (Llama 3.x models)
+- **Infra:** Docker Compose, multi-stage Dockerfile
 
-## Prerequisites
+## Getting Started
 
-- Node.js 18+
-- MongoDB 6+
-- Docker Engine 20.10+
-- At least 4GB RAM
-- 10GB+ disk space for projects
+The entire stack — API, MongoDB, Redis, and all language images — comes up with one command.
+Full first-time-build and day-to-day instructions are in **[run.md](run.md)**:
 
-## Installation
-
-1. **Clone the repository**
-   ```bash
-   git clone <repository-url>
-   cd collaborative-coding-backend
-   ```
-
-2. **Install dependencies**
-   ```bash
-   npm install
-   ```
-
-3. **Configure environment variables**
-   ```bash
-   cp .env.example .env
-   ```
-   
-   Edit `.env` and set your configuration:
-   ```env
-   PORT=3000
-   MONGODB_URI=mongodb://localhost:27017/collaborative-coding
-   JWT_SECRET=your-super-secret-key
-   PROJECTS_DIR=/var/codex/projects
-   
-   # Container Pool (optional)
-   ENABLE_CONTAINER_POOL=true
-   POOL_SIZE_PYTHON=3
-   POOL_SIZE_NEXTJS=3
-   POOL_SIZE_NODEJS=3
-   ```
-
-4. **Create projects directory**
-   ```bash
-   sudo mkdir -p /var/codex/projects
-   sudo chmod 777 /var/codex/projects
-   ```
-
-5. **Start MongoDB** (if not running)
-   ```bash
-   # Using Docker
-   docker run -d --name mongodb -p 27017:27017 mongo:6
-   
-   # Or using system service
-   sudo systemctl start mongod
-   ```
-
-6. **Build Docker images** (for container pool)
-   ```bash
-   cd docker/images
-   chmod +x build.sh
-   ./build.sh
-   ```
-
-7. **Create Docker network**
-   ```bash
-   docker network create codex-network
-   ```
-
-## Running the Server
-
-### Development Mode
 ```bash
-npm run dev
-```
-
-### Production Mode
-```bash
-npm start
-```
-
-The server will start on `http://localhost:3000` (or the port specified in `.env`)
-
-## Container Setup
-
-For detailed container setup and configuration, see [docs/CONTAINER_SETUP.md](docs/CONTAINER_SETUP.md).
-
-Quick overview:
-- Pre-built images for Python, Next.js, and Node.js
-- Container pool for instant allocation (< 2s)
-- Automatic pause/resume based on activity
-- File sync between host and container
-- WebSocket events for real-time status updates
-
-## API Documentation
-
-### Authentication Endpoints
-
-#### Register User
-```http
-POST /api/auth/register
-Content-Type: application/json
-
-{
-  "email": "user@example.com",
-  "username": "johndoe",
-  "password": "securepassword"
-}
-```
-
-#### Login
-```http
-POST /api/auth/login
-Content-Type: application/json
-
-{
-  "email": "user@example.com",
-  "password": "securepassword"
-}
-```
-
-#### Get Current User
-```http
-GET /api/auth/me
-Authorization: Bearer <token>
-```
-
-### Team Endpoints
-
-#### Create Team
-```http
-POST /api/teams
-Authorization: Bearer <token>
-Content-Type: application/json
-
-{
-  "name": "My Development Team"
-}
-```
-
-#### Get User Teams
-```http
-GET /api/teams
-Authorization: Bearer <token>
-```
-
-#### Add Team Member
-```http
-POST /api/teams/:teamId/members
-Authorization: Bearer <token>
-Content-Type: application/json
-
-{
-  "userEmail": "member@example.com",
-  "role": "member"
-}
-```
-
-### Project Endpoints
-
-#### Create Project
-```http
-POST /api/projects/start
-Authorization: Bearer <token>
-Content-Type: application/json
-
-{
-  "name": "My Next.js App",
-  "type": "nextjs",
-  "teamId": "team-uuid"
-}
-```
-
-Supported types: `nextjs`, `react`, `vue`, `python`, `flask`, `express`
-
-#### Get Projects
-```http
-GET /api/projects
-Authorization: Bearer <token>
-```
-
-#### Resume Project
-```http
-POST /api/projects/:projectId/resume
-Authorization: Bearer <token>
-```
-
-#### Pause Project
-```http
-POST /api/projects/:projectId/pause
-Authorization: Bearer <token>
-```
-
-### File Endpoints
-
-#### Get File Tree
-```http
-GET /api/files/:projectId/tree
-Authorization: Bearer <token>
-```
-
-#### Read File
-```http
-GET /api/files/:projectId/read?filepath=src/index.js
-Authorization: Bearer <token>
-```
-
-#### Write File
-```http
-POST /api/files/:projectId/write
-Authorization: Bearer <token>
-Content-Type: application/json
-
-{
-  "filepath": "src/index.js",
-  "content": "console.log('Hello World');"
-}
-```
-
-#### Create File/Directory
-```http
-POST /api/files/:projectId/create
-Authorization: Bearer <token>
-Content-Type: application/json
-
-{
-  "filepath": "src/utils/helper.js",
-  "type": "file"
-}
-```
-
-## WebSocket Events
-
-Connect to WebSocket with authentication:
-```javascript
-const socket = io('http://localhost:3000', {
-  auth: {
-    token: 'your-jwt-token'
-  }
-});
-```
-
-### Client → Server Events
-
-#### Join Project
-```javascript
-socket.emit('join-project', {
-  teamId: 'team-uuid',
-  projectId: 'project-uuid'
-});
-```
-
-#### Open File (Acquire Lock)
-```javascript
-socket.emit('open-file', {
-  filename: 'src/index.js',
-  projectId: 'project-uuid'
-});
-```
-
-#### Close File (Release Lock)
-```javascript
-socket.emit('close-file', {
-  filename: 'src/index.js'
-});
-```
-
-#### File Edit
-```javascript
-socket.emit('file-edit', {
-  filename: 'src/index.js',
-  content: 'updated content',
-  diff: { /* diff object */ }
-});
-```
-
-#### Execute Command
-```javascript
-socket.emit('execute-command', {
-  command: 'npm install'
-});
-```
-
-### Server → Client Events
-
-#### Active Locks
-```javascript
-socket.on('active-locks', (data) => {
-  console.log('Current file locks:', data.locks);
-});
-```
-
-#### File Locked
-```javascript
-socket.on('file-locked', (data) => {
-  console.log(`File ${data.filename} is locked by ${data.lockedBy}`);
-});
-```
-
-#### File Opened
-```javascript
-socket.on('file-opened', (data) => {
-  console.log(`${data.username} opened ${data.filename}`);
-});
-```
-
-#### File Update
-```javascript
-socket.on('file-update', (data) => {
-  console.log('File updated:', data.filename);
-  // Apply changes to editor
-});
-```
-
-#### Terminal Output
-```javascript
-socket.on('terminal-output', (data) => {
-  console.log(`[${data.type}]`, data.data);
-});
+cd backend
+docker compose up --build -d      # first time (builds backend + language images)
+curl http://localhost:2000/health # -> {"status":"ok"}
 ```
 
 ## Project Structure
 
 ```
-├── src/
-│   ├── config/
-│   │   └── database.js          # MongoDB configuration
-│   ├── middleware/
-│   │   ├── auth.js              # JWT authentication
-│   │   ├── errorHandler.js      # Error handling
-│   │   └── teamAuth.js          # Team authorization
-│   ├── models/
-│   │   └── index.js             # Database models
-│   ├── routes/
-│   │   ├── auth.routes.js       # Authentication routes
-│   │   ├── team.routes.js       # Team management routes
-│   │   ├── project.routes.js    # Project management routes
-│   │   └── file.routes.js       # File operations routes
-│   ├── sockets/
-│   │   └── index.js             # WebSocket handlers
-│   ├── utils/
-│   │   ├── docker.js            # Docker utilities
-│   │   └── boilerplate.js       # Project initialization
-│   └── server.js                # Main server entry point
-├── .env.example                 # Environment variables template
-├── .gitignore
-├── package.json
-└── README.md
+backend/src/
+├── server.js            # entry point — Express + Socket.io bootstrap
+├── config/              # database, redis, container configuration
+├── middleware/          # auth, teamAuth, rate limiting, error handling
+├── models/              # MongoDB collections + index definitions
+├── routes/              # REST: auth · teams · projects · files · containers
+├── services/            # ContainerService · OnDemand · File · Terminal
+├── sockets/             # WebSocket handlers: collaboration, locks, terminal,
+│                        #   file CRUD, sessions, voice chat, container events
+├── jobs/                # background workers (resource monitor, idle check)
+├── ai-modules/          # Groq: completion · error-detective · explanation · langmem
+└── utils/               # docker, portManager, logger, errors, path safety
+
+backend/docker/images/   # Dockerfiles for 15+ project runtimes
 ```
 
-## Database Collections
+> API reference: the full endpoint catalog lives in [ARCHITECTURE.md](ARCHITECTURE.md) and the
+> importable [CodeX-API-Collection.json](CodeX-API-Collection.json) (Postman/Hoppscotch).
 
-### users
-```javascript
-{
-  userId: String (unique),
-  email: String (unique),
-  username: String,
-  passwordHash: String,
-  createdAt: Date,
-  lastLogin: Date
-}
-```
+---
 
-### teams
-```javascript
-{
-  teamId: String (unique),
-  name: String,
-  members: [
-    {
-      userId: String,
-      role: String (owner|admin|member),
-      joinedAt: Date
-    }
-  ],
-  projects: [String],
-  createdAt: Date,
-  lastActive: Date
-}
-```
-
-### projects
-```javascript
-{
-  projectId: String (unique),
-  name: String,
-  type: String,
-  containerId: String,
-  status: String (running|paused|stopped),
-  teamId: String,
-  createdBy: String,
-  createdAt: Date,
-  lastAccessed: Date,
-  port: Number,
-  metadata: Object
-}
-```
-
-### fileLocks
-```javascript
-{
-  teamId: String,
-  projectId: String,
-  filename: String,
-  lockedBy: String (userId),
-  socketId: String,
-  timestamp: Date (TTL indexed)
-}
-```
-
-### sessions
-```javascript
-{
-  socketId: String (unique),
-  userId: String,
-  teamId: String,
-  projectId: String,
-  activeFiles: [String],
-  connectedAt: Date,
-  lastActivity: Date
-}
-```
-
-## Development Roadmap
-
-### Phase 1: Core Foundation ✅
-- [x] Project structure setup
-- [x] MongoDB integration
-- [x] Authentication system
-- [x] Team management
-- [x] Docker utilities
-
-### Phase 2: Project Management ✅
-- [x] Project initialization API
-- [x] Boilerplate templates
-- [x] Container lifecycle management
-- [x] File operations
-
-### Phase 3: Real-Time Collaboration 🚧
-- [x] WebSocket setup
-- [x] File locking mechanism
-- [ ] Operational Transform/CRDT integration
-- [ ] Terminal streaming optimization
-
-### Phase 4: Enhancement
-- [ ] Code AI integration
-- [ ] Git integration
-- [ ] Dependency management optimization
-- [ ] Rate limiting
-- [ ] Advanced monitoring
-
-## Troubleshooting
-
-### Docker Permission Issues
-```bash
-sudo usermod -aG docker $USER
-newgrp docker
-```
-
-### MongoDB Connection Issues
-Check if MongoDB is running:
-```bash
-sudo systemctl status mongod
-```
-
-### Port Already in Use
-Change the PORT in `.env` file or kill the process:
-```bash
-lsof -ti:3000 | xargs kill -9
-```
-
-### Container Build Fails
-Check Docker logs:
-```bash
-docker logs <container-id>
-```
-
-## Security Considerations
-
-- Always use strong JWT secrets in production
-- Enable CORS only for trusted origins
-- Use HTTPS in production
-- Implement rate limiting
-- Regularly update dependencies
-- Sanitize all user inputs
-- Use Docker security best practices
-
-## Performance Tips
-
-- Use MongoDB indexes (already configured)
-- Implement Redis for session management (future)
-- Use container resource limits
-- Implement project cleanup cron jobs
-- Monitor container resource usage
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Submit a pull request
-
-## License
-
-MIT License
-
-## Support
-
-For issues and questions, please open an issue on GitHub.
+<div align="center">
+Part of <b>CodeX</b> — see the <a href="../frontend/README.md">frontend README</a> for the collaborative IDE UI.
+</div>
