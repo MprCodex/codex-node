@@ -1,9 +1,27 @@
-version: '3.8'
+# =============================================================================
+# CodeX Backend — single-file Docker Compose stack
+# =============================================================================
+# Brings up everything the backend needs in one command:
+#   - MongoDB            (primary datastore)
+#   - Redis + SRH        (local cache, fronted by an Upstash-compatible REST proxy
+#                         so the unchanged @upstash/redis client works locally)
+#   - backend            (Express + Socket.io API/WebSocket server)
+#
+#   docker compose up --build
+#
+# The backend's core feature is launching per-project code-execution containers
+# through the HOST Docker daemon, so it is given the docker CLI (see Dockerfile)
+# plus access to /var/run/docker.sock. See the SECURITY note on the backend
+# service before exposing this anywhere other than localhost.
+#
+# Defaults are baked in so `docker compose up` works with no extra files. Override
+# any value via the shell environment or an .env file next to this compose file.
+# =============================================================================
 
 services:
-  # ===========================================
-  # MongoDB Database
-  # ===========================================
+  # ---------------------------------------------------------------------------
+  # MongoDB — users, teams, projects, fileLocks, sessions, containerMappings.
+  # ---------------------------------------------------------------------------
   mongodb:
     image: mongo:7.0
     container_name: codex-mongodb
@@ -16,184 +34,176 @@ services:
       - "${MONGO_PORT:-27017}:27017"
     volumes:
       - mongodb_data:/data/db
-      - mongodb_config:/data/configdb
-      - ./scripts/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
-    networks:
-      - codex-network
+      # NOTE: scripts/mongo-init.js is intentionally NOT mounted. The backend
+      # creates every index it needs at startup (src/models/index.js), and the
+      # init script defined some of the same indexes with different options
+      # (e.g. containerMappings.projectId unique vs sparse, lastActivity plain
+      # vs TTL) — that triggered MongoDB IndexOptionsConflict and crash-looped
+      # the backend. Letting the app own all indexes avoids the conflict.
     healthcheck:
-      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand('ping').ok"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 30s
+      start_period: 20s
 
-  # ===========================================
-  # Redis Cache
-  # ===========================================
+  # ---------------------------------------------------------------------------
+  # Redis — the actual data store for caching / rate-limiting / distributed locks.
+  # The app speaks the Upstash REST protocol, so it does NOT talk to this service
+  # directly; it goes through the SRH proxy below.
+  # ---------------------------------------------------------------------------
   redis:
     image: redis:7-alpine
     container_name: codex-redis
     restart: unless-stopped
-    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-redispassword}
-    ports:
-      - "${REDIS_PORT:-6379}:6379"
+    command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
-    networks:
-      - codex-network
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-redispassword}", "ping"]
+      test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  # ===========================================
-  # CodeX Backend API
-  # ===========================================
+  # ---------------------------------------------------------------------------
+  # Serverless Redis HTTP (SRH) — Upstash-compatible REST gateway in front of the
+  # local Redis. This is what makes "use Redis locally" work without touching the
+  # @upstash/redis-based code. The backend points UPSTASH_REDIS_REST_URL here.
+  # ---------------------------------------------------------------------------
+  serverless-redis-http:
+    image: hiett/serverless-redis-http:latest
+    container_name: codex-srh
+    restart: unless-stopped
+    environment:
+      SRH_MODE: env
+      SRH_TOKEN: ${SRH_TOKEN:-codex_local_token}
+      SRH_CONNECTION_STRING: "redis://redis:6379"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Base-image builder — ONE-SHOT, runs OUTSIDE the backend, then exits.
+  #
+  # The app runs purely ON-DEMAND: it creates a fresh per-project container the
+  # first time a project is opened. For that to work the per-project base images
+  # (codex-python / codex-nodejs / codex-nextjs / …) must already exist on the
+  # HOST daemon. They can't be built from inside the backend container, because
+  # the host daemon can't see build contexts (docker/images/*) that live inside
+  # another container — so we build them here, against the mounted host socket.
+  #
+  # NOTE: no warm pool is created — that's intentional (on-demand only).
+  # Re-runs are cheap: existing image layers are cached.
+  # ---------------------------------------------------------------------------
+  image-builder:
+    image: docker:27-cli
+    container_name: codex-image-builder
+    restart: "no"
+    working_dir: /app
+    # build.sh is bash (arrays etc.) — add bash, then build the base images only.
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["apk add --no-cache bash >/dev/null && bash docker/images/build.sh"]
+    volumes:
+      # Host Docker daemon — images are built on the host.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Source tree (read-only) so the script + image build contexts are available.
+      - ./:/app:ro
+
+  # ---------------------------------------------------------------------------
+  # CodeX backend — Express + Socket.io API server.
+  # ---------------------------------------------------------------------------
   backend:
     build:
       context: .
       dockerfile: Dockerfile
+    image: codex-backend:latest
     container_name: codex-backend
     restart: unless-stopped
+    # SECURITY: mounting the host Docker socket grants root-equivalent access to
+    # the host, and we run as root so the socket is usable. This is required for
+    # the per-project container feature. Fine for LOCAL dev only — never expose
+    # this stack to an untrusted network.
+    user: root
     environment:
       NODE_ENV: ${NODE_ENV:-production}
-      PORT: ${PORT:-5000}
-      
-      # MongoDB Connection
-      MONGODB_URI: mongodb://${MONGO_ROOT_USERNAME:-admin}:${MONGO_ROOT_PASSWORD:-adminpassword}@mongodb:27017/${MONGO_DATABASE:-codex}?authSource=admin
-      
-      # Redis Connection
-      REDIS_URL: redis://:${REDIS_PASSWORD:-redispassword}@redis:6379
-      
-      # JWT Configuration
-      JWT_SECRET: ${JWT_SECRET}
+      PORT: ${BACKEND_PORT:-2000}
+
+      # --- MongoDB (db name is read from MONGODB_DB_NAME, not the URI path) ---
+      MONGODB_URI: "mongodb://${MONGO_ROOT_USERNAME:-admin}:${MONGO_ROOT_PASSWORD:-adminpassword}@mongodb:27017/${MONGO_DATABASE:-codex}?authSource=admin"
+      MONGODB_DB_NAME: ${MONGO_DATABASE:-codex}
+
+      # --- Redis via local SRH (Upstash REST compatible) ---
+      UPSTASH_REDIS_REST_URL: "http://serverless-redis-http:80"
+      UPSTASH_REDIS_REST_TOKEN: ${SRH_TOKEN:-codex_local_token}
+
+      # --- Auth ---
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-me-O9dxLDFZ-rotate-this-secret}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
-      
-      # Container Pool Configuration
-      ENABLE_CONTAINER_POOL: ${ENABLE_CONTAINER_POOL:-true}
-      CONTAINER_POOL_SIZE_PYTHON: ${CONTAINER_POOL_SIZE_PYTHON:-3}
-      CONTAINER_POOL_SIZE_NODEJS: ${CONTAINER_POOL_SIZE_NODEJS:-3}
-      CONTAINER_POOL_SIZE_NEXTJS: ${CONTAINER_POOL_SIZE_NEXTJS:-3}
-      CONTAINER_IDLE_TIMEOUT: ${CONTAINER_IDLE_TIMEOUT:-300000}
-      CONTAINER_MAX_LIFETIME: ${CONTAINER_MAX_LIFETIME:-86400000}
-      
-      # Resource Limits
-      CONTAINER_MEMORY_LIMIT: ${CONTAINER_MEMORY_LIMIT:-1024m}
+
+      # --- CORS (frontend dev origins) ---
+      CORS_ALLOW_ALL: ${CORS_ALLOW_ALL:-false}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+
+      # --- Code-execution containers (on-demand mode) ---
+      ENABLE_CONTAINER_POOL: ${ENABLE_CONTAINER_POOL:-false}
+      DOCKER_NETWORK: codex-network
+      DOCKER_SOCKET: /var/run/docker.sock
+      # Project files live on the HOST so that sibling-container bind mounts
+      # resolve correctly against the host daemon. The in-container path is kept
+      # IDENTICAL to the host path (see the matching bind mount under volumes).
+      PROJECTS_DIR: ${HOST_PROJECTS_PATH:-/home/adi/Documents/code/CodeX/backend/projects}
+      # Hostname shown in container "Live Preview" URLs (use your IP/domain on a VPS).
+      PUBLIC_HOST: ${PUBLIC_HOST:-localhost}
+
+      # --- Per-project container images (build with: bash docker/images/build.sh) ---
+      IMAGE_PYTHON: ${IMAGE_PYTHON:-codex-python:latest}
+      IMAGE_NODEJS: ${IMAGE_NODEJS:-codex-nodejs:latest}
+      IMAGE_NEXTJS: ${IMAGE_NEXTJS:-codex-nextjs:latest}
+
+      # --- Container resource limits & lifecycle ---
+      CONTAINER_MEMORY_LIMIT: ${CONTAINER_MEMORY_LIMIT:-1g}
       CONTAINER_CPU_LIMIT: ${CONTAINER_CPU_LIMIT:-0.5}
-      
-      # Port Range for Containers
       CONTAINER_PORT_START: ${CONTAINER_PORT_START:-10000}
       CONTAINER_PORT_END: ${CONTAINER_PORT_END:-20000}
-      
-      # Docker Socket
-      DOCKER_SOCKET: /var/run/docker.sock
+      CONTAINER_IDLE_TIMEOUT: ${CONTAINER_IDLE_TIMEOUT:-300000}
+
+      # --- AI (Groq) — optional; set GROQ_API_KEY to enable AI features ---
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
     ports:
-      - "${PORT:-5000}:5000"
+      - "${BACKEND_PORT:-2000}:2000"
     volumes:
+      # Host Docker daemon — lets the backend spawn per-project containers.
       - /var/run/docker.sock:/var/run/docker.sock
-      - container_workspaces:/app/workspaces
-    networks:
-      - codex-network
+      # Projects dir mounted at the SAME absolute path inside the container so
+      # the bind-mount paths the backend hands to `docker run` are valid on the host.
+      - "${HOST_PROJECTS_PATH:-/home/adi/Documents/code/CodeX/backend/projects}:${HOST_PROJECTS_PATH:-/home/adi/Documents/code/CodeX/backend/projects}"
     depends_on:
       mongodb:
         condition: service_healthy
-      redis:
-        condition: service_healthy
+      serverless-redis-http:
+        condition: service_started
+      # NOTE: intentionally NOT waiting on image-builder. The backend serves
+      # fine without the per-project base images — they're only needed the first
+      # time a project is opened (on-demand). image-builder runs in parallel and
+      # the images become available shortly after; until then, opening a project
+      # of a not-yet-built type just logs a warning.
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
+      test: ["CMD-SHELL", "curl -f http://localhost:${BACKEND_PORT:-2000}/health || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 40s
+      start_period: 30s
 
-  # ===========================================
-  # Nginx Reverse Proxy (Optional)
-  # ===========================================
-  nginx:
-    image: nginx:alpine
-    container_name: codex-nginx
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./nginx/ssl:/etc/nginx/ssl:ro
-    networks:
-      - codex-network
-    depends_on:
-      - backend
-    profiles:
-      - production
+# =============================================================================
+# Networks — intentionally NOT declared. The stack uses Compose's auto-created
+# default network (services reach each other by name). The per-project code-exec
+# containers the backend launches use `codex-network` (DOCKER_NETWORK), which the
+# app creates on demand — that network is managed outside Compose.
+# =============================================================================
 
-  # ===========================================
-  # Monitoring - Prometheus (Optional)
-  # ===========================================
-  prometheus:
-    image: prom/prometheus:latest
-    container_name: codex-prometheus
-    restart: unless-stopped
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--web.enable-lifecycle'
-    ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
-    volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus_data:/prometheus
-    networks:
-      - codex-network
-    profiles:
-      - monitoring
-
-  # ===========================================
-  # Monitoring - Grafana (Optional)
-  # ===========================================
-  grafana:
-    image: grafana/grafana:latest
-    container_name: codex-grafana
-    restart: unless-stopped
-    environment:
-      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
-      GF_USERS_ALLOW_SIGN_UP: false
-    ports:
-      - "${GRAFANA_PORT:-3000}:3000"
-    volumes:
-      - grafana_data:/var/lib/grafana
-      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
-    networks:
-      - codex-network
-    depends_on:
-      - prometheus
-    profiles:
-      - monitoring
-
-# ===========================================
-# Networks
-# ===========================================
-networks:
-  codex-network:
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.28.0.0/16
-
-# ===========================================
+# =============================================================================
 # Volumes
-# ===========================================
+# =============================================================================
 volumes:
   mongodb_data:
-    driver: local
-  mongodb_config:
-    driver: local
   redis_data:
-    driver: local
-  container_workspaces:
-    driver: local
-  prometheus_data:
-    driver: local
-  grafana_data:
-    driver: local

@@ -49,9 +49,12 @@ ENV NODE_ENV=production \
 WORKDIR /app
 
 # Install runtime dependencies
+# docker-cli is required because the app shells out to `docker` (spawn/spawnSync)
+# to manage per-project code-execution containers via the mounted host socket.
 RUN apk add --no-cache \
     curl \
-    tini
+    tini \
+    docker-cli
 
 # Copy node_modules from dependencies stage
 COPY --from=dependencies /app/node_modules ./node_modules
@@ -70,9 +73,9 @@ USER nodejs
 # Expose API port
 EXPOSE 5000
 
-# Health check
+# Health check — the app exposes a public /health endpoint on $PORT
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:5000/api/health || exit 1
+    CMD curl -f http://localhost:${PORT}/health || exit 1
 
 # Use tini as init system
 ENTRYPOINT ["/sbin/tini", "--"]

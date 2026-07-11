@@ -3,7 +3,7 @@
  * Handles dynamic port allocation and release for containers
  */
 
-const { exec } = require('child_process');
+const net = require('net');
 const { Models } = require('../models');
 const { portLogger: log } = require('./logger');
 
@@ -112,22 +112,46 @@ class PortManager {
   }
 
   /**
-   * Check if a port is available on the system
+   * Check if a port is available.
+   *
+   * Implemented with a Node `net` bind test instead of shelling out to
+   * lsof/ss/netstat: those tools are not present in the slim container image
+   * (they exit 127), and — more importantly — they would inspect THIS
+   * container's network namespace, whereas the allocated port is actually
+   * bound on the host by `docker run -p hostPort:...`. The in-memory
+   * `allocatedPorts` set plus the host daemon's own "port already allocated"
+   * error (handled by the caller, which releases the port) are the real
+   * guards against collisions; this bind test is a cheap, dependency-free
+   * sanity check that works identically on every platform.
+   *
    * @param {number} port - Port to check
-   * @returns {Promise<boolean>}
+   * @returns {Promise<boolean>} True if the port can be bound
    */
   async isPortAvailable(port) {
     return new Promise((resolve) => {
-      const command = process.platform === 'win32'
-        ? `netstat -ano | findstr :${port}`
-        : `lsof -i :${port} 2>/dev/null || ss -tuln 2>/dev/null | grep :${port}`;
+      const tester = net.createServer();
+      let settled = false;
+      const done = (val) => { if (!settled) { settled = true; resolve(val); } };
 
-      exec(command, { timeout: 2000 }, (error, stdout) => {
-        // If command finds something, port is in use
-        // If error or empty output, port is available
-        const inUse = stdout && stdout.trim().length > 0;
-        resolve(!inUse);
+      tester.once('error', (err) => {
+        // Only a real "in use"/"forbidden" bind means unavailable. For any
+        // other (unexpected) error, fail OPEN → report available, because the
+        // authoritative check is the host docker daemon: `docker run -p` will
+        // reject a truly-taken host port and the caller releases it. Failing
+        // closed here risks exhausting the whole range on a spurious error.
+        if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+          done(false);
+        } else {
+          done(true);
+        }
       });
+
+      tester.once('listening', () => {
+        tester.close(() => done(true));
+      });
+
+      // 0.0.0.0 so an IPv4 wildcard bind elsewhere is detected too.
+      tester.listen(port, '0.0.0.0');
     });
   }
 
