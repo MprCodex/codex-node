@@ -29,6 +29,7 @@ import teamRoutes from './routes/team.routes';
 import fileRoutes from './routes/file.routes';
 import containerRoutes from './routes/container.routes';
 import rtcRoutes from './routes/rtc.routes';
+import chatRoutes from './routes/chat.routes';
 import { aiRoutes } from './ai-modules';
 import { initializeSocketHandlers } from './sockets';
 import portManager from './utils/portManager';
@@ -198,6 +199,7 @@ export async function buildApp() {
   await app.register(fileRoutes, { prefix: '/api/files' });
   await app.register(containerRoutes, { prefix: '/api/containers' });
   await app.register(rtcRoutes, { prefix: '/api/rtc' });
+  await app.register(chatRoutes, { prefix: '/api/chat' });
   await app.register(aiRoutes, { prefix: '/api/ai' });
 
   initializeSocketHandlers(io);

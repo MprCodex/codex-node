@@ -162,6 +162,17 @@ export interface ContainerEventDoc {
   details?: Record<string, unknown>;
 }
 
+/** One persistent team-chat message (per project). */
+export interface ChatMessageDoc {
+  messageId: string;
+  projectId: string;
+  teamId: string;
+  userId: string;
+  username: string;
+  text: string;
+  createdAt: Date;
+}
+
 /** The authenticated principal attached to HTTP requests. */
 export interface AuthUser {
   userId: string;

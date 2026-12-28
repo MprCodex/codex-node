@@ -3,6 +3,7 @@ import { getDB } from '../config/database';
 import { env } from '../config/env';
 import { createLogger } from '../utils/logger';
 import type {
+  ChatMessageDoc,
   ContainerEventDoc,
   ContainerMappingDoc,
   FileLockDoc,
@@ -30,6 +31,7 @@ export const Models = {
   projectFiles: (): Collection<ProjectFileDoc> => getDB().collection<ProjectFileDoc>('projectFiles'),
   containerEvents: (): Collection<ContainerEventDoc> =>
     getDB().collection<ContainerEventDoc>('containerEvents'),
+  chatMessages: (): Collection<ChatMessageDoc> => getDB().collection<ChatMessageDoc>('chatMessages'),
 
   /** Create every index the app relies on. Idempotent; call once at startup. */
   async initializeIndexes(): Promise<void> {
@@ -104,6 +106,11 @@ export const Models = {
       { key: { projectId: 1 } },
       { key: { teamId: 1, projectId: 1 } },
       { key: { lastActivity: 1 }, expireAfterSeconds: 86400 }, // TTL: 24 hours
+    ]);
+
+    await db.collection('chatMessages').createIndexes([
+      { key: { messageId: 1 }, unique: true },
+      { key: { projectId: 1, createdAt: -1, _id: -1 } }, // history paging (covers its sort)
     ]);
 
     log.info('All database indexes initialized');

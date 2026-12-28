@@ -12,6 +12,7 @@ import { registerCollaborationHandlers } from './collaborationHandlers';
 import { registerTerminalHandlers } from './terminalHandlers';
 import { registerContainerHandlers } from './containerHandlers';
 import { registerVoiceChatHandlers } from './voiceChatHandlers';
+import { registerChatHandlers } from './chatHandlers';
 
 // AI modules
 import { registerAIHandlers } from '../ai-modules';
@@ -34,6 +35,7 @@ export function initializeSocketHandlers(io: AppServer): void {
     registerTerminalHandlers(io, socket);
     registerContainerHandlers(io, socket);
     registerVoiceChatHandlers(io, socket);
+    registerChatHandlers(io, socket);
     registerAIHandlers(io, socket);
   });
 
