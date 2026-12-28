@@ -3,31 +3,118 @@
  * Background job to monitor container resource usage
  */
 
-const { Models } = require('../models');
-const DockerUtils = require('../utils/docker');
-const { resourceLogger: log } = require('../utils/logger');
+import type { Collection, WithId } from 'mongodb';
+import { v4 as uuidv4 } from 'uuid';
+import { Models } from '../models';
+import DockerUtils from '../utils/docker';
+import { resourceLogger as log } from '../utils/logger';
+import type { ProjectDoc } from '../types/models';
 
-class ResourceMonitor {
+export interface ResourceThresholds {
+  cpuPercent: number;
+  memoryPercent: number;
+  diskPercent: number;
+}
+
+/**
+ * Raw `docker stats` fields as this monitor reads them.
+ * NOTE: DockerUtils.getContainerStats() resolves { cpu, memory, netIO, blockIO },
+ * so `network` / `disk` are never present and those figures are always 0.
+ * Kept as in the original JS (faithful port).
+ */
+export interface RawContainerStats {
+  cpu?: string;
+  memory?: string;
+  network?: string;
+  disk?: string;
+}
+
+export interface ParsedResourceStats {
+  cpu: { percent: number };
+  memory: { used: number; limit: number; percent: number };
+  network: { in: number; out: number };
+  disk: { read: number; write: number };
+}
+
+export interface ResourceStats extends ParsedResourceStats {
+  projectId: string;
+  containerId: string;
+  timestamp: Date;
+}
+
+/** Document shape of the `resourceStats` collection. */
+export interface ResourceStatsDoc extends ResourceStats {
+  createdAt: Date;
+}
+
+export interface ResourceAlert {
+  type: 'cpu' | 'memory';
+  message: string;
+  value: number;
+  threshold: number;
+}
+
+export interface AggregatedContainerStats {
+  containerId: string;
+  projectId: string;
+  cpu: ResourceStats['cpu'];
+  memory: ResourceStats['memory'];
+  timestamp: Date;
+}
+
+export interface HistoricalStatsOptions {
+  hours?: number;
+  limit?: number;
+}
+
+export interface SystemStats {
+  containers: { running: number; paused: number; stopped: number; total: number };
+  resources: {
+    /** `toFixed(2)` string when containers are monitored, otherwise the number 0. */
+    avgCpuPercent: string | number;
+    avgMemoryPercent: string | number;
+    monitored: number;
+  };
+  thresholds: ResourceThresholds;
+  isRunning: boolean;
+  checkInterval: number;
+}
+
+const MEMORY_MULTIPLIERS: Record<string, number> = {
+  B: 1,
+  KB: 1024,
+  KIB: 1024,
+  MB: 1024 * 1024,
+  MIB: 1024 * 1024,
+  GB: 1024 * 1024 * 1024,
+  GIB: 1024 * 1024 * 1024,
+};
+
+export class ResourceMonitor {
+  checkInterval: number;
+  isRunning: boolean;
+  interval: NodeJS.Timeout | null;
+  thresholds: ResourceThresholds;
+  /** Latest stats cache: containerId -> stats */
+  latestStats: Map<string, ResourceStats>;
+
   constructor() {
-    this.checkInterval = parseInt(process.env.RESOURCE_CHECK_INTERVAL_MS) || 30000; // 30 seconds
+    this.checkInterval = parseInt(process.env.RESOURCE_CHECK_INTERVAL_MS ?? '') || 30000; // 30 seconds
     this.isRunning = false;
     this.interval = null;
-    
+
     // Alert thresholds
     this.thresholds = {
-      cpuPercent: parseFloat(process.env.RESOURCE_CPU_THRESHOLD) || 80,
-      memoryPercent: parseFloat(process.env.RESOURCE_MEMORY_THRESHOLD) || 85,
-      diskPercent: parseFloat(process.env.RESOURCE_DISK_THRESHOLD) || 90
+      cpuPercent: parseFloat(process.env.RESOURCE_CPU_THRESHOLD ?? '') || 80,
+      memoryPercent: parseFloat(process.env.RESOURCE_MEMORY_THRESHOLD ?? '') || 85,
+      diskPercent: parseFloat(process.env.RESOURCE_DISK_THRESHOLD ?? '') || 90,
     };
 
-    // Latest stats cache
-    this.latestStats = new Map(); // containerId -> stats
+    this.latestStats = new Map();
   }
 
-  /**
-   * Start the resource monitor
-   */
-  start() {
+  /** Start the resource monitor */
+  start(): void {
     if (this.isRunning) {
       log.warn('Already running');
       return;
@@ -38,15 +125,13 @@ class ResourceMonitor {
     this.interval = setInterval(() => this.check(), this.checkInterval);
 
     // Run initial check
-    this.check().catch(err => {
+    this.check().catch((err: unknown) => {
       log.error('Initial check failed:', err);
     });
   }
 
-  /**
-   * Stop the resource monitor
-   */
-  stop() {
+  /** Stop the resource monitor */
+  stop(): void {
     if (!this.isRunning) {
       return;
     }
@@ -60,15 +145,15 @@ class ResourceMonitor {
     log.info('Stopped');
   }
 
-  /**
-   * Run resource check on all running containers
-   */
-  async check() {
+  /** Run resource check on all running containers */
+  async check(): Promise<void> {
     try {
-      const projects = await Models.projects().find({
-        'container.status': 'running',
-        'container.containerId': { $exists: true, $ne: null }
-      }).toArray();
+      const projects = await Models.projects()
+        .find({
+          'container.status': 'running',
+          'container.containerId': { $exists: true, $ne: null },
+        })
+        .toArray();
 
       if (projects.length === 0) {
         return;
@@ -76,40 +161,42 @@ class ResourceMonitor {
 
       log.debug(`Checking ${projects.length} running containers`);
 
-      const checkPromises = projects.map(project => 
-        this.checkContainerResources(project).catch(err => {
+      const checkPromises = projects.map((project) =>
+        this.checkContainerResources(project).catch((err: unknown) => {
           log.error(`Error checking ${project.projectId}:`, err);
           return null;
-        })
+        }),
       );
 
       await Promise.all(checkPromises);
-
     } catch (error) {
       log.error('Check error:', error);
     }
   }
 
-  /**
-   * Check resources for a single container
-   * @param {Object} project - Project document
-   */
-  async checkContainerResources(project) {
-    const { projectId, container } = project;
-    const { containerId } = container;
+  /** Check resources for a single container */
+  async checkContainerResources(project: ProjectDoc): Promise<ResourceStats | null> {
+    const { projectId } = project;
+    const containerId = project.container?.containerId;
+    // check() only selects projects with a containerId; this narrows the type.
+    if (!containerId) {
+      return null;
+    }
 
     try {
-      const stats = await DockerUtils.getContainerStats(containerId);
+      const stats: RawContainerStats | null = await DockerUtils.getContainerStats(containerId);
 
       if (!stats) {
         return null;
       }
 
       // Parse and calculate percentages
-      const resourceStats = this.parseStats(stats);
-      resourceStats.projectId = projectId;
-      resourceStats.containerId = containerId;
-      resourceStats.timestamp = new Date();
+      const resourceStats: ResourceStats = {
+        ...this.parseStats(stats),
+        projectId,
+        containerId,
+        timestamp: new Date(),
+      };
 
       // Cache latest stats
       this.latestStats.set(containerId, resourceStats);
@@ -121,20 +208,16 @@ class ResourceMonitor {
       await this.storeStats(resourceStats);
 
       return resourceStats;
-
     } catch (error) {
       log.error(`Failed to get stats for ${containerId}:`, error);
       return null;
     }
   }
 
-  /**
-   * Parse Docker stats output
-   * @param {Object} stats - Raw Docker stats
-   */
-  parseStats(stats) {
+  /** Parse Docker stats output */
+  parseStats(stats: RawContainerStats): ParsedResourceStats {
     // Parse CPU percentage (format: "0.00%")
-    const cpuPercent = parseFloat(stats.cpu?.replace('%', '') || 0);
+    const cpuPercent = parseFloat(stats.cpu?.replace('%', '') || '0');
 
     // Parse memory (format: "10.5MiB / 512MiB" or percentage)
     let memoryUsed = 0;
@@ -143,7 +226,7 @@ class ResourceMonitor {
 
     if (stats.memory) {
       if (stats.memory.includes('/')) {
-        const [used, limit] = stats.memory.split('/').map(s => s.trim());
+        const [used = '', limit = ''] = stats.memory.split('/').map((s) => s.trim());
         memoryUsed = this.parseMemoryValue(used);
         memoryLimit = this.parseMemoryValue(limit);
         memoryPercent = memoryLimit > 0 ? (memoryUsed / memoryLimit) * 100 : 0;
@@ -156,7 +239,7 @@ class ResourceMonitor {
     let netIn = 0;
     let netOut = 0;
     if (stats.network) {
-      const [inBytes, outBytes] = stats.network.split('/').map(s => s.trim());
+      const [inBytes, outBytes] = stats.network.split('/').map((s) => s.trim());
       netIn = this.parseByteValue(inBytes);
       netOut = this.parseByteValue(outBytes);
     }
@@ -165,78 +248,58 @@ class ResourceMonitor {
     let diskRead = 0;
     let diskWrite = 0;
     if (stats.disk) {
-      const [read, write] = stats.disk.split('/').map(s => s.trim());
+      const [read, write] = stats.disk.split('/').map((s) => s.trim());
       diskRead = this.parseByteValue(read);
       diskWrite = this.parseByteValue(write);
     }
 
     return {
       cpu: {
-        percent: cpuPercent
+        percent: cpuPercent,
       },
       memory: {
         used: memoryUsed,
         limit: memoryLimit,
-        percent: memoryPercent
+        percent: memoryPercent,
       },
       network: {
         in: netIn,
-        out: netOut
+        out: netOut,
       },
       disk: {
         read: diskRead,
-        write: diskWrite
-      }
+        write: diskWrite,
+      },
     };
   }
 
-  /**
-   * Parse memory value to bytes
-   * @param {string} value - Memory value string (e.g., "10.5MiB")
-   */
-  parseMemoryValue(value) {
+  /** Parse memory value to bytes (e.g. "10.5MiB") */
+  parseMemoryValue(value: string): number {
     const match = value.match(/^([\d.]+)\s*(B|KB|KiB|MB|MiB|GB|GiB)?$/i);
     if (!match) return 0;
 
-    const num = parseFloat(match[1]);
+    const num = parseFloat(match[1] ?? '');
     const unit = (match[2] || 'B').toUpperCase();
 
-    const multipliers = {
-      'B': 1,
-      'KB': 1024,
-      'KIB': 1024,
-      'MB': 1024 * 1024,
-      'MIB': 1024 * 1024,
-      'GB': 1024 * 1024 * 1024,
-      'GIB': 1024 * 1024 * 1024
-    };
-
-    return num * (multipliers[unit] || 1);
+    return num * (MEMORY_MULTIPLIERS[unit] || 1);
   }
 
-  /**
-   * Parse byte value string
-   * @param {string} value - Byte value string
-   */
-  parseByteValue(value) {
+  /** Parse byte value string */
+  parseByteValue(value: string | undefined): number {
     if (!value) return 0;
     return this.parseMemoryValue(value);
   }
 
-  /**
-   * Check if stats exceed thresholds
-   * @param {Object} project - Project document
-   * @param {Object} stats - Resource stats
-   */
-  async checkThresholds(project, stats) {
-    const alerts = [];
+  /** Check if stats exceed thresholds */
+  async checkThresholds(project: ProjectDoc, stats: ResourceStats): Promise<void> {
+    const alerts: ResourceAlert[] = [];
 
     if (stats.cpu.percent > this.thresholds.cpuPercent) {
       alerts.push({
         type: 'cpu',
         message: `CPU usage ${stats.cpu.percent.toFixed(1)}% exceeds threshold ${this.thresholds.cpuPercent}%`,
         value: stats.cpu.percent,
-        threshold: this.thresholds.cpuPercent
+        threshold: this.thresholds.cpuPercent,
       });
     }
 
@@ -245,7 +308,7 @@ class ResourceMonitor {
         type: 'memory',
         message: `Memory usage ${stats.memory.percent.toFixed(1)}% exceeds threshold ${this.thresholds.memoryPercent}%`,
         value: stats.memory.percent,
-        threshold: this.thresholds.memoryPercent
+        threshold: this.thresholds.memoryPercent,
       });
     }
 
@@ -254,20 +317,15 @@ class ResourceMonitor {
     }
   }
 
-  /**
-   * Handle resource alerts
-   * @param {Object} project - Project document
-   * @param {Array} alerts - List of alerts
-   * @param {Object} stats - Current stats
-   */
-  async handleAlerts(project, alerts, stats) {
+  /** Handle resource alerts */
+  async handleAlerts(project: ProjectDoc, alerts: ResourceAlert[], stats: ResourceStats): Promise<void> {
     log.warn(`Alerts for project ${project.projectId}:`, alerts);
 
     // Log alert to container events
     for (const alert of alerts) {
       await Models.containerEvents().insertOne({
-        eventId: require('uuid').v4(),
-        containerId: project.container.containerId,
+        eventId: uuidv4(),
+        containerId: stats.containerId, // same value as project.container.containerId
         projectId: project.projectId,
         eventType: 'resource-alert',
         details: {
@@ -275,9 +333,9 @@ class ResourceMonitor {
           message: alert.message,
           value: alert.value,
           threshold: alert.threshold,
-          stats
+          stats,
         },
-        timestamp: new Date()
+        timestamp: new Date(),
       });
     }
 
@@ -285,15 +343,12 @@ class ResourceMonitor {
     // Future: Auto-scale or restart container if critical
   }
 
-  /**
-   * Store stats in database for historical analysis
-   * @param {Object} stats - Resource stats
-   */
-  async storeStats(stats) {
+  /** Store stats in database for historical analysis */
+  async storeStats(stats: ResourceStats): Promise<void> {
     try {
       await this.resourceStats().insertOne({
         ...stats,
-        createdAt: new Date()
+        createdAt: new Date(),
       });
     } catch (error) {
       // Non-critical - don't throw
@@ -301,19 +356,14 @@ class ResourceMonitor {
     }
   }
 
-  /**
-   * Get latest stats for a container
-   * @param {string} containerId - Container ID
-   */
-  getLatestStats(containerId) {
+  /** Get latest stats for a container */
+  getLatestStats(containerId: string): ResourceStats | undefined {
     return this.latestStats.get(containerId);
   }
 
-  /**
-   * Get aggregated stats for all running containers
-   */
-  async getAggregatedStats() {
-    const stats = [];
+  /** Get aggregated stats for all running containers */
+  async getAggregatedStats(): Promise<AggregatedContainerStats[]> {
+    const stats: AggregatedContainerStats[] = [];
 
     for (const [containerId, containerStats] of this.latestStats) {
       stats.push({
@@ -321,7 +371,7 @@ class ResourceMonitor {
         projectId: containerStats.projectId,
         cpu: containerStats.cpu,
         memory: containerStats.memory,
-        timestamp: containerStats.timestamp
+        timestamp: containerStats.timestamp,
       });
     }
 
@@ -331,12 +381,11 @@ class ResourceMonitor {
     return stats;
   }
 
-  /**
-   * Get historical stats for a project
-   * @param {string} projectId - Project ID
-   * @param {Object} options - Query options
-   */
-  async getHistoricalStats(projectId, options = {}) {
+  /** Get historical stats for a project */
+  async getHistoricalStats(
+    projectId: string,
+    options: HistoricalStatsOptions = {},
+  ): Promise<WithId<ResourceStatsDoc>[]> {
     const { hours = 24, limit = 1000 } = options;
 
     const since = new Date(Date.now() - hours * 60 * 60 * 1000);
@@ -345,34 +394,31 @@ class ResourceMonitor {
       const stats = await this.resourceStats()
         .find({
           projectId,
-          timestamp: { $gte: since }
+          timestamp: { $gte: since },
         })
         .sort({ timestamp: -1 })
         .limit(limit)
         .toArray();
 
       return stats;
-
     } catch (error) {
       log.error('Failed to get historical stats:', error);
       return [];
     }
   }
 
-  /**
-   * Get overall system stats
-   */
-  async getSystemStats() {
+  /** Get overall system stats */
+  async getSystemStats(): Promise<SystemStats> {
     const runningCount = await Models.projects().countDocuments({
-      'container.status': 'running'
+      'container.status': 'running',
     });
 
     const pausedCount = await Models.projects().countDocuments({
-      'container.status': 'paused'
+      'container.status': 'paused',
     });
 
     const stoppedCount = await Models.projects().countDocuments({
-      'container.status': 'stopped'
+      'container.status': 'stopped',
     });
 
     // Calculate average resource usage
@@ -391,41 +437,34 @@ class ResourceMonitor {
         running: runningCount,
         paused: pausedCount,
         stopped: stoppedCount,
-        total: runningCount + pausedCount + stoppedCount
+        total: runningCount + pausedCount + stoppedCount,
       },
       resources: {
         avgCpuPercent: containerCount > 0 ? (totalCpu / containerCount).toFixed(2) : 0,
         avgMemoryPercent: containerCount > 0 ? (totalMemory / containerCount).toFixed(2) : 0,
-        monitored: containerCount
+        monitored: containerCount,
       },
       thresholds: this.thresholds,
       isRunning: this.isRunning,
-      checkInterval: this.checkInterval
+      checkInterval: this.checkInterval,
     };
   }
 
-  /**
-   * Get resource stats collection
-   */
-  resourceStats() {
-    return Models.getDB().collection('resourceStats');
+  /** Get resource stats collection */
+  resourceStats(): Collection<ResourceStatsDoc> {
+    return Models.getDB().collection<ResourceStatsDoc>('resourceStats');
   }
 
-  /**
-   * Initialize indexes for resource stats
-   */
-  async initializeIndexes() {
+  /** Initialize indexes for resource stats */
+  async initializeIndexes(): Promise<void> {
     try {
       const collection = this.resourceStats();
 
       await collection.createIndex({ projectId: 1, timestamp: -1 });
       await collection.createIndex({ containerId: 1, timestamp: -1 });
-      
+
       // TTL index - auto-delete stats older than 7 days
-      await collection.createIndex(
-        { createdAt: 1 },
-        { expireAfterSeconds: 7 * 24 * 60 * 60 }
-      );
+      await collection.createIndex({ createdAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 });
 
       log.info('Indexes initialized');
     } catch (error) {
@@ -433,20 +472,17 @@ class ResourceMonitor {
     }
   }
 
-  /**
-   * Cleanup old stats
-   */
-  async cleanup() {
+  /** Cleanup old stats */
+  async cleanup(): Promise<number> {
     try {
       const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-      
+
       const result = await this.resourceStats().deleteMany({
-        createdAt: { $lt: cutoff }
+        createdAt: { $lt: cutoff },
       });
 
       log.info(`Cleaned up ${result.deletedCount} old stats`);
       return result.deletedCount;
-
     } catch (error) {
       log.error('Cleanup failed:', error);
       return 0;
@@ -454,4 +490,4 @@ class ResourceMonitor {
   }
 }
 
-module.exports = new ResourceMonitor();
+export default new ResourceMonitor();
