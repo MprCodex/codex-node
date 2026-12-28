@@ -165,6 +165,8 @@ describe.skipIf(!mongoUp)('Socket.io', () => {
       userId: alice.userId,
       username: alice.username,
       isMuted: false,
+      isVideoOn: false,
+      isScreenSharing: false,
     });
     await socket.emitWithAck('voice-leave', {});
   });

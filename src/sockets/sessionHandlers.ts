@@ -6,6 +6,7 @@ import { errorMessage } from '../utils/errors';
 import { isTeamMember } from '../plugins/auth';
 import type { AppServer, AppSocket } from '../types/socket';
 import { activeSessions, projectStreamProcesses, type ActiveSession } from './socketState';
+import { leaveVoiceRoom } from './voiceChatHandlers';
 
 /** Untrusted client payload of `join-project`. */
 interface JoinProjectPayload {
@@ -75,6 +76,18 @@ async function releaseSocketProjectState(
   const { teamId, projectId } = session;
   const roomName = `${teamId}-${projectId}`;
 
+  // The call belongs to the project: leaving / switching must not leave a ghost voice participant.
+  leaveVoiceRoom(io, socket);
+
+  // Drop the project context before the first await: a voice-join / chat-send
+  // processed while the release is in flight must not act on the old project.
+  const wasCurrentRoom = socket.data.currentRoom === roomName;
+  if (wasCurrentRoom) {
+    socket.data.currentRoom = null;
+    socket.data.teamId = null;
+    socket.data.projectId = null;
+  }
+
   // Find all files locked by this user BEFORE deleting
   const userLocks = await Models.fileLocks().find({
     socketId: socket.id
@@ -99,7 +112,7 @@ async function releaseSocketProjectState(
   await Models.sessions().deleteOne({ socketId: socket.id });
   activeSessions.delete(socket.id);
 
-  if (socket.data.currentRoom === roomName) {
+  if (wasCurrentRoom) {
     socket.to(roomName).emit('user-left', {
       userId: socket.data.userId,
       username: socket.data.username,

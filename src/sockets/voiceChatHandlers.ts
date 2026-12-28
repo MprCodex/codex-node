@@ -1,18 +1,18 @@
 /**
  * Voice Chat WebRTC Signaling Handlers
  *
- * Implements WebRTC signaling for peer-to-peer audio communication.
+ * Implements WebRTC signaling for peer-to-peer audio / video communication.
  * This module handles:
- * - Voice room join/leave
- * - WebRTC offer/answer negotiation
+ * - Voice room join/leave (capped at VOICE_MAX_PARTICIPANTS)
+ * - WebRTC offer/answer negotiation (also reused for renegotiation)
  * - ICE candidate exchange
- * - Mute state synchronization
+ * - Mute and camera / screen-share state synchronization
  *
  * Architecture:
  * - Each project room has an associated voice chat room
  * - Users automatically join voice chat when entering a project
  * - Peer connections are established in a mesh topology for small groups
- * - All signaling is relayed through the server; audio is peer-to-peer
+ * - All signaling is relayed through the server; media is peer-to-peer
  */
 
 import type { Ack, AppServer, AppSocket } from '../types/socket';
@@ -24,7 +24,14 @@ export interface VoiceParticipant {
   userId: string;
   username: string;
   isMuted: boolean;
+  /** Sending the camera. */
+  isVideoOn: boolean;
+  /** Sending the screen. A peer sends at most one video track, so never true together with isVideoOn. */
+  isScreenSharing: boolean;
 }
+
+/** Mesh topology: every peer uploads to every other peer, so the room is capped. */
+const VOICE_MAX_PARTICIPANTS = Math.max(1, Number.parseInt(process.env.VOICE_MAX_PARTICIPANTS || '', 10) || 8);
 
 /** Client payloads are untrusted: every field is optional and guarded at runtime. */
 interface VoiceOfferPayload {
@@ -49,9 +56,17 @@ interface VoiceMuteTogglePayload {
   isMuted: boolean;
 }
 
+interface VoiceMediaStateResponse {
+  success: boolean;
+  error?: string;
+  isVideoOn?: boolean;
+  isScreenSharing?: boolean;
+}
+
 interface VoiceJoinResponse {
   success: boolean;
   error?: string;
+  code?: 'ROOM_FULL';
   participants?: VoiceParticipant[];
 }
 
@@ -152,6 +167,28 @@ function updateParticipantMuteState(voiceRoom: string, socketId: string, isMuted
   return false;
 }
 
+/**
+ * Take the socket out of its voice room (if any) and tell the remaining peers.
+ * Shared by voice-leave, room switches, leaving the project and disconnect.
+ */
+export function leaveVoiceRoom(io: AppServer, socket: AppSocket): void {
+  const voiceRoom = socket.data.voiceRoom;
+  if (!voiceRoom) return;
+
+  const removed = removeParticipant(voiceRoom, socket.id);
+  socket.leave(voiceRoom);
+  socket.data.voiceRoom = null;
+
+  if (removed) {
+    log.info(`[Voice] ${socket.data.username} left voice chat`);
+    io.to(voiceRoom).emit('voice-user-left', {
+      socketId: socket.id,
+      userId: socket.data.userId,
+      username: socket.data.username,
+    });
+  }
+}
+
 /** Register voice chat related socket handlers */
 export function registerVoiceChatHandlers(io: AppServer, socket: AppSocket): void {
   /**
@@ -174,19 +211,30 @@ export function registerVoiceChatHandlers(io: AppServer, socket: AppSocket): voi
 
       const voiceRoom = getVoiceRoomName(currentRoom);
 
-      // Switched project without voice-leave: clean up the previous voice room
-      // (same steps as voice-leave) so no ghost participant / stale membership remains.
-      const previousRoom = socket.data.voiceRoom;
-      if (previousRoom && previousRoom !== voiceRoom) {
-        const removed = removeParticipant(previousRoom, socket.id);
-        socket.leave(previousRoom);
-        if (removed) {
-          io.to(previousRoom).emit('voice-user-left', {
-            socketId: socket.id,
-            userId: socket.data.userId,
-            username: socket.data.username,
+      // A socket re-joining the room it is already in is never rejected and keeps
+      // its participant entry (mute / camera / screen flags) — nothing to announce.
+      const current = getParticipants(voiceRoom);
+      if (current.some((p) => p.socketId === socket.id)) {
+        if (typeof callback === 'function') {
+          callback({ success: true, participants: current });
+        }
+        return;
+      }
+
+      if (current.length >= VOICE_MAX_PARTICIPANTS) {
+        if (typeof callback === 'function') {
+          callback({
+            success: false,
+            error: `Voice room is full (max ${VOICE_MAX_PARTICIPANTS} participants)`,
+            code: 'ROOM_FULL',
           });
         }
+        return;
+      }
+
+      // Still in another voice room: leave it first so no ghost participant remains.
+      if (socket.data.voiceRoom !== voiceRoom) {
+        leaveVoiceRoom(io, socket);
       }
 
       // Add this user to voice participants
@@ -195,6 +243,8 @@ export function registerVoiceChatHandlers(io: AppServer, socket: AppSocket): voi
         userId: socket.data.userId,
         username: socket.data.username,
         isMuted: false,
+        isVideoOn: false,
+        isScreenSharing: false,
       };
 
       addParticipant(voiceRoom, participant);
@@ -214,12 +264,7 @@ export function registerVoiceChatHandlers(io: AppServer, socket: AppSocket): voi
       }
 
       // Notify other participants about new user
-      socket.to(voiceRoom).emit('voice-user-joined', {
-        socketId: socket.id,
-        userId: socket.data.userId,
-        username: socket.data.username,
-        isMuted: false,
-      });
+      socket.to(voiceRoom).emit('voice-user-joined', participant);
     } catch (error) {
       log.error(`voice-join error: ${errorMessage(error)}`, { stack: errorStack(error) });
 
@@ -235,32 +280,7 @@ export function registerVoiceChatHandlers(io: AppServer, socket: AppSocket): voi
    */
   socket.on('voice-leave', async (_data: unknown, callback: Ack<VoiceLeaveResponse>) => {
     try {
-      const voiceRoom = socket.data.voiceRoom;
-
-      if (!voiceRoom) {
-        if (typeof callback === 'function') {
-          callback({ success: true });
-        }
-        return;
-      }
-
-      // Remove from participants
-      const removed = removeParticipant(voiceRoom, socket.id);
-
-      // Leave socket room
-      socket.leave(voiceRoom);
-      socket.data.voiceRoom = null;
-
-      if (removed) {
-        log.info(`[Voice] ${socket.data.username} left voice chat`);
-
-        // Notify other participants
-        io.to(voiceRoom).emit('voice-user-left', {
-          socketId: socket.id,
-          userId: socket.data.userId,
-          username: socket.data.username,
-        });
-      }
+      leaveVoiceRoom(io, socket);
 
       if (typeof callback === 'function') {
         callback({ success: true });
@@ -373,8 +393,16 @@ export function registerVoiceChatHandlers(io: AppServer, socket: AppSocket): voi
   socket.on('voice-mute-toggle', async (data: VoiceMuteTogglePayload, callback: Ack<VoiceMuteToggleResponse>) => {
     try {
       // A null/undefined payload throws here and is answered by the catch below, as in the JS original.
-      const { isMuted } = data;
+      const { isMuted }: { isMuted: unknown } = data;
       const voiceRoom = socket.data.voiceRoom;
+
+      // Untrusted payload: the value is stored and re-broadcast, so it must be a real boolean.
+      if (typeof isMuted !== 'boolean') {
+        if (typeof callback === 'function') {
+          callback({ success: false, error: 'isMuted must be a boolean' });
+        }
+        return;
+      }
 
       if (!voiceRoom) {
         if (typeof callback === 'function') {
@@ -406,6 +434,53 @@ export function registerVoiceChatHandlers(io: AppServer, socket: AppSocket): voi
 
       if (typeof callback === 'function') {
         callback({ success: false, error: 'Failed to toggle mute' });
+      }
+    }
+  });
+
+  /**
+   * Camera / screen-share state
+   * Stores the provided flags and broadcasts to all participants including sender
+   */
+  socket.on('voice-media-state', async (data: unknown, callback: Ack<VoiceMediaStateResponse>) => {
+    try {
+      const voiceRoom = socket.data.voiceRoom;
+      const participant = voiceRoom
+        ? getParticipants(voiceRoom).find((p) => p.socketId === socket.id)
+        : undefined;
+
+      if (!voiceRoom || !participant) {
+        if (typeof callback === 'function') {
+          callback({ success: false, error: 'Not in voice chat' });
+        }
+        return;
+      }
+
+      // Untrusted payload: only the provided keys change; anything but `true` is false.
+      const { isVideoOn, isScreenSharing }: { isVideoOn?: unknown; isScreenSharing?: unknown } =
+        typeof data === 'object' && data !== null ? data : {};
+      if (isVideoOn !== undefined) participant.isVideoOn = isVideoOn === true;
+      if (isScreenSharing !== undefined) participant.isScreenSharing = isScreenSharing === true;
+      // One video track per peer: the screen replaces the camera.
+      if (participant.isScreenSharing) participant.isVideoOn = false;
+
+      const state = { isVideoOn: participant.isVideoOn, isScreenSharing: participant.isScreenSharing };
+
+      io.to(voiceRoom).emit('voice-media-changed', {
+        socketId: socket.id,
+        userId: socket.data.userId,
+        username: socket.data.username,
+        ...state,
+      });
+
+      if (typeof callback === 'function') {
+        callback({ success: true, ...state });
+      }
+    } catch (error) {
+      log.error(`voice-media-state error: ${errorMessage(error)}`, { stack: errorStack(error) });
+
+      if (typeof callback === 'function') {
+        callback({ success: false, error: 'Failed to update media state' });
       }
     }
   });
@@ -444,22 +519,7 @@ export function registerVoiceChatHandlers(io: AppServer, socket: AppSocket): voi
    */
   socket.on('disconnect', () => {
     try {
-      const voiceRoom = socket.data.voiceRoom;
-
-      if (voiceRoom) {
-        const removed = removeParticipant(voiceRoom, socket.id);
-
-        if (removed) {
-          log.info(`[Voice] ${socket.data.username} disconnected from voice chat`);
-
-          // Notify remaining participants
-          io.to(voiceRoom).emit('voice-user-left', {
-            socketId: socket.id,
-            userId: socket.data.userId,
-            username: socket.data.username,
-          });
-        }
-      }
+      leaveVoiceRoom(io, socket);
     } catch (error) {
       log.error(`voice disconnect cleanup error: ${errorMessage(error)}`);
     }
