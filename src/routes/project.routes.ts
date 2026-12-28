@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import { Type } from '@sinclair/typebox';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
@@ -5,6 +6,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { Models } from '../models';
 import { authenticate, isTeamAdmin, verifyProjectAccess } from '../plugins/auth';
 import containerService from '../services/containerService';
+import fileService from '../services/fileService';
 import containerConfig from '../config/containerConfig';
 import DockerUtils from '../utils/docker';
 import { errorMessage } from '../utils/errors';
@@ -47,6 +49,9 @@ const UpdateProjectBody = Type.Object({
   // string + length are checked in the handler.
   notes: Type.Optional(Type.Unknown()),
 });
+
+/** Dependency / build output directories left out of a project download. */
+const DOWNLOAD_EXCLUDES = ['node_modules', '.next', '.git', '__pycache__', 'venv', '.venv', 'dist', 'build', 'target'];
 
 const ExecBody = Type.Object({
   command: Type.String({ minLength: 1 }),
@@ -387,6 +392,7 @@ const projectRoutes: FastifyPluginAsyncTypebox = async (app) => {
           // confuse the idle-check job.
           await Models.fileLocks().deleteMany({ projectId: project.projectId });
           await Models.sessions().deleteMany({ projectId: project.projectId });
+          await Models.chatMessages().deleteMany({ projectId: project.projectId });
         } catch (cleanupError) {
           log.error(`Error cleaning up project data: ${errorMessage(cleanupError)}`);
         }
@@ -638,6 +644,72 @@ const projectRoutes: FastifyPluginAsyncTypebox = async (app) => {
       } catch (error) {
         log.error(`Reassign container error: ${errorMessage(error)}`);
         return reply.code(500).send({ error: 'Failed to reassign container' });
+      }
+    },
+  );
+
+  /**
+   * GET /api/projects/:projectId/download
+   * Stream the project directory as a gzip tarball
+   */
+  app.get(
+    '/:projectId/download',
+    {
+      onRequest: verifyProjectAccess,
+      schema: { tags: ['projects'], summary: 'Download project files as a .tar.gz', params: ProjectParams },
+    },
+    async (request, reply) => {
+      try {
+        const { project } = request;
+        const dir = fileService.getProjectDir(project);
+
+        const stats = await fs.stat(dir).catch(() => null);
+        if (!stats?.isDirectory()) {
+          return reply.code(404).send({ error: 'Project files not found' });
+        }
+
+        // ponytail: no size cap — the archive is streamed, never buffered, but a huge
+        // project still costs CPU and bandwidth. Add a du-based limit if projects get large.
+        // Flags are limited to what both GNU tar and Alpine's busybox tar accept.
+        const tar = spawn('tar', ['-czf', '-', '-C', dir, ...DOWNLOAD_EXCLUDES.map((name) => `--exclude=${name}`), '.'], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+        let stderr = '';
+        tar.stderr.on('data', (chunk: Buffer) => {
+          if (stderr.length < 2000) stderr += chunk.toString();
+        });
+        // Headers are already out by the time tar can fail, so the only honest
+        // signal left is a broken transfer: destroy the stream.
+        tar.on('error', (error) => {
+          log.error(`Download: failed to run tar for ${project.projectId}: ${error.message}`);
+          tar.stdout.destroy(error);
+        });
+        tar.on('exit', (code, signal) => {
+          if (code === 0 || signal) return; // signal = killed below after a client disconnect
+          // 1 = non-fatal warning (a file changed or vanished while being read, which
+          // collaborators' saves make routine); the archive is still complete.
+          if (code === 1) {
+            log.warn(`Download: tar warnings for ${project.projectId}: ${stderr.trim()}`);
+            return;
+          }
+          log.error(`Download: tar exited with code ${code} for ${project.projectId}: ${stderr.trim()}`);
+          tar.stdout.destroy(new Error(`tar exited with code ${code}`));
+        });
+        // 'close' on the response (finished or client gone); request.raw 'close'
+        // fires as soon as the body-less GET is read, which would kill tar at once.
+        reply.raw.on('close', () => {
+          if (tar.exitCode === null) tar.kill();
+        });
+
+        const filename = project.name.replace(/[^A-Za-z0-9._-]/g, '_') || 'project';
+        return reply
+          .header('Content-Type', 'application/gzip')
+          .header('Content-Disposition', `attachment; filename="${filename}.tar.gz"`)
+          .send(tar.stdout);
+      } catch (error) {
+        log.error(`Download project error: ${errorMessage(error)}`);
+        return reply.code(500).send({ error: 'Failed to download project' });
       }
     },
   );

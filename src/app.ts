@@ -129,6 +129,8 @@ export async function buildApp() {
     origin,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    // Lets the cross-origin web client read the project download's filename.
+    exposedHeaders: ['Content-Disposition'],
   });
   // Opt-in per route: `config: { rateLimit: { max, timeWindow } }` (AUDIT-018).
   await app.register(rateLimit, {
