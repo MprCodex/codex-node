@@ -71,7 +71,10 @@ export async function buildApp() {
     cors: { origin, credentials: true },
   });
   app.decorate('io', io);
-  app.addHook('onClose', async () => {
+  // preClose, not onClose: Fastify waits for open connections before onClose,
+  // and a connected WebSocket never ends on its own — shutdown would hang until
+  // the forced-exit timer. Dropping the sockets first lets the server drain.
+  app.addHook('preClose', async () => {
     await io.close();
   });
 

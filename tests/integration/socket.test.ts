@@ -211,3 +211,21 @@ describe.skipIf(!mongoUp)('Socket.io', () => {
     expect(received.map((r) => r.offer.sdp)).toEqual(['from-alice', 'marker']);
   });
 });
+
+describe.skipIf(!mongoUp)('shutdown', () => {
+  it('app.close() completes while a socket client is still connected', async () => {
+    const app = await startApp();
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const { port } = app.server.address() as AddressInfo;
+    const user = await seedUser('closer');
+    const client = connect(`http://127.0.0.1:${port}`, { auth: { token: user.token }, transports: ['websocket'] });
+    await new Promise<void>((resolve, reject) => {
+      client.once('connect', () => resolve());
+      client.once('connect_error', reject);
+    });
+    const dropped = new Promise<void>((resolve) => client.once('disconnect', () => resolve()));
+    await stopApp(app); // hung until the forced-exit timer when sockets were closed in onClose
+    await dropped;
+    client.close();
+  }, 5000);
+});
