@@ -37,6 +37,46 @@
             "contentType": "application/json",
             "body": "{\n  \"email\": \"test@example.com\",\n  \"password\": \"password123\"\n}"
           }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/auth/me",
+          "name": "Update Profile",
+          "method": "PATCH",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"username\": \"newname\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/auth/change-password",
+          "name": "Change Password",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"currentPassword\": \"password123\",\n  \"newPassword\": \"newpassword123\"\n}"
+          }
         }
       ]
     },
@@ -139,6 +179,38 @@
             "contentType": "application/json",
             "body": "{\n  \"name\": \"Updated Team Name\"\n}"
           }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/teams/<<teamId>>/members/<<userId>>",
+          "name": "Change Member Role",
+          "method": "PATCH",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            },
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"role\": \"admin\"\n}"
+          }
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/teams/<<teamId>>/leave",
+          "name": "Leave Team",
+          "method": "POST",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
         }
       ]
     },
@@ -215,6 +287,18 @@
           "endpoint": "<<base_url>>/api/projects/<<projectId>>",
           "name": "Delete Project",
           "method": "DELETE",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/projects/<<projectId>>/download",
+          "name": "Download Project",
+          "method": "GET",
           "headers": [
             {
               "key": "Authorization",
@@ -350,6 +434,13 @@
           "name": "Health Check",
           "method": "GET",
           "headers": []
+        },
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/ready",
+          "name": "Readiness Check",
+          "method": "GET",
+          "headers": []
         }
       ]
     }
@@ -371,7 +462,7 @@
           "value": "your-team-id-here"
         },
         {
-          "key": "projectId", 
+          "key": "projectId",
           "value": "your-project-id-here"
         },
         {

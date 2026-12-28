@@ -14,10 +14,11 @@ Complete API documentation for the CodeX collaborative coding platform.
 6. [File APIs](#file-apis)
 7. [Container APIs](#container-apis)
 8. [WebRTC APIs](#webrtc-apis)
-9. [WebSocket Events](#websocket-events)
-10. [Error Codes](#error-codes)
-11. [Rate Limiting](#rate-limiting)
-12. [SDKs & Examples](#sdks--examples)
+9. [Team Chat](#team-chat)
+10. [WebSocket Events](#websocket-events)
+11. [Error Codes](#error-codes)
+12. [Rate Limiting](#rate-limiting)
+13. [SDKs & Examples](#sdks--examples)
 
 > **Interactive docs:** the server (TypeScript + Fastify) generates an OpenAPI document from
 > its route schemas and serves Swagger UI at `/docs` when `ENABLE_API_DOCS` is on (the
@@ -264,6 +265,70 @@ curl http://localhost:3000/api/auth/me \
 |--------|-------|-------------|
 | 401 | Unauthorized | Invalid or expired token |
 | 404 | User not found | User no longer exists |
+
+---
+
+### Update Profile
+
+Change your username (trimmed, 3-30 characters).
+
+```http
+PATCH /api/auth/me
+```
+
+**Request Body:**
+
+```json
+{ "username": "newname" }
+```
+
+**Success Response (200 OK):**
+
+```json
+{
+  "message": "Profile updated",
+  "user": { "userId": "550e8400-...", "email": "john@example.com", "username": "newname" }
+}
+```
+
+**Error Responses:**
+
+| Status | Error | Description |
+|--------|-------|-------------|
+| 400 | Username must be 3-30 characters | Invalid username |
+| 409 | Username already taken | Another user has this username |
+
+---
+
+### Change Password
+
+Rate limited to 5 requests per minute per IP. Tokens issued before the change stay valid until they expire.
+
+```http
+POST /api/auth/change-password
+```
+
+**Request Body:**
+
+```json
+{ "currentPassword": "old-secret", "newPassword": "new-secret" }
+```
+
+`newPassword` must be at least 6 characters.
+
+**Success Response (200 OK):**
+
+```json
+{ "message": "Password updated" }
+```
+
+**Error Responses:**
+
+| Status | Error | Description |
+|--------|-------|-------------|
+| 400 | Validation error | `newPassword` shorter than 6 characters |
+| 401 | Current password is incorrect | Wrong `currentPassword` |
+| 429 | Too many requests | Rate limit exceeded |
 
 ---
 
@@ -515,6 +580,62 @@ curl -X DELETE http://localhost:3000/api/teams/660e8400.../members/550e8400... \
 | 403 | Cannot remove owner | Owners cannot be removed |
 | 403 | Insufficient permissions | Not admin or owner |
 | 404 | Member not found | User is not a team member |
+
+---
+
+### Change Member Role
+
+Set a member's role to `member` or `admin`. Requires admin or owner role. The owner's role cannot be changed.
+
+```http
+PATCH /api/teams/:teamId/members/:userId
+```
+
+**Request Body:**
+
+```json
+{ "role": "admin" }
+```
+
+**Success Response (200 OK):**
+
+```json
+{
+  "message": "Member role updated",
+  "team": { "teamId": "660e8400-...", "name": "My Team", "members": [ { "userId": "550e8400-...", "role": "admin", "username": "johndoe", "email": "john@example.com" } ] }
+}
+```
+
+**Error Responses:**
+
+| Status | Error | Description |
+|--------|-------|-------------|
+| 400 | Cannot change the team owner's role | Target is the team owner |
+| 403 | Admin access required | Caller is not admin or owner |
+| 404 | Member not found | Target user is not a team member |
+
+---
+
+### Leave Team
+
+Remove yourself from a team. The owner cannot leave.
+
+```http
+POST /api/teams/:teamId/leave
+```
+
+**Success Response (200 OK):**
+
+```json
+{ "message": "Left team" }
+```
+
+**Error Responses:**
+
+| Status | Error | Description |
+|--------|-------|-------------|
+| 400 | Team owner cannot leave the team | Caller owns the team |
+| 403 | Not a team member | Caller is not in the team |
 
 ---
 
@@ -806,6 +927,40 @@ curl -X DELETE http://localhost:3000/api/projects/770e8400... \
 ```
 
 **Note:** This permanently deletes all project files.
+
+---
+
+### Download Project
+
+Streams the project directory as a gzip tarball. Requires project membership.
+`node_modules`, `.next`, `.git`, `__pycache__`, `venv`, `.venv`, `dist`, `build` and `target` are excluded.
+
+```http
+GET /api/projects/:projectId/download
+```
+
+**Example Request:**
+
+```bash
+curl -OJ http://localhost:3000/api/projects/770e8400.../download \
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIs..."
+```
+
+**Success Response (200 OK):** binary body with
+
+```http
+Content-Type: application/gzip
+Content-Disposition: attachment; filename="<project name>.tar.gz"
+```
+
+Characters outside `[A-Za-z0-9._-]` in the project name are replaced with `_`.
+
+**Error Responses:**
+
+| Status | Error | Description |
+|--------|-------|-------------|
+| 403 | No access to this project | Caller is not in the project's team |
+| 404 | Project files not found | The project has no directory on disk yet |
 
 ---
 
@@ -1235,6 +1390,24 @@ curl http://localhost:3000/api/containers/abc123def456/stats \
 
 ---
 
+## Readiness
+
+Public probe for load balancers / orchestrators. MongoDB is required; Docker is reported but does not affect the status code.
+
+```http
+GET /ready
+```
+
+**Responses:**
+
+```json
+{ "status": "ready", "checks": { "database": true, "docker": true } }
+```
+
+`200` when the database answers a ping, otherwise `503` with `"status": "not-ready"`.
+
+---
+
 ## WebRTC APIs
 
 ### Get ICE Servers
@@ -1273,6 +1446,73 @@ curl http://localhost:3000/api/rtc/ice-servers \
 - The TURN entry is only present when `TURN_URLS` is configured together with either
   `TURN_SECRET` (coturn `use-auth-secret`: time-limited credentials valid for `ttl`
   seconds, `TURN_CREDENTIAL_TTL_SECONDS`) or static `TURN_USERNAME` + `TURN_CREDENTIAL`.
+
+---
+
+## Team Chat
+
+Persistent chat, one conversation per project. Messages are sent over Socket.io; history is
+available over both Socket.io and REST. Socket events require the socket to have joined the
+project with `join-project` first, otherwise the ack is
+`{ "success": false, "error": "Join a project first" }`. The server takes the author and the
+project from the authenticated socket, never from the payload.
+
+**Message:**
+
+```json
+{
+  "messageId": "uuid",
+  "projectId": "uuid",
+  "userId": "uuid",
+  "username": "alice",
+  "text": "hello team",
+  "createdAt": "2026-01-01T12:00:00.000Z",
+  "clientId": "optional, echoed from chat-send"
+}
+```
+
+### Socket events
+
+| Direction | Event | Payload | Ack / notes |
+|-----------|-------|---------|-------------|
+| Client → Server | `chat-send` | `{ text, clientId? }` | `{ success: true, message }` or `{ success: false, error, code? }`. `text` is trimmed and must be 1-2000 characters (`code: "VALIDATION_ERROR"`). `clientId` (string, ≤ 64 chars) is echoed back for optimistic-UI reconciliation. Limited to 10 messages per 10 s per socket (`code: "RATE_LIMITED"`). |
+| Server → Client | `chat-message` | `Message` | Sent to everyone in the project room, including the sender. |
+| Client → Server | `chat-history` | `{ before?, limit? }` | `{ success: true, messages, hasMore }` or `{ success: false, error }`. `before` is the ISO `createdAt` of the oldest message already loaded; `limit` is clamped to 1-100 (default 50). `messages` are ordered oldest → newest. |
+| Client → Server | `chat-typing` | `{ isTyping: boolean }` | No ack. |
+| Server → Client | `chat-user-typing` | `{ userId, username, isTyping }` | Sent to the other sockets in the project room. Not cleared on disconnect — clients should time the indicator out. |
+| Server → Client | `chat-message-deleted` | `{ messageId }` | Sent to the project room after a REST delete. |
+
+### Get Chat History
+
+Requires authentication and membership of the project's team (403 otherwise).
+
+```http
+GET /api/chat/:projectId/messages?before=<ISO createdAt>&limit=<1-100>
+```
+
+**Success Response (200 OK):**
+
+```json
+{ "messages": [ /* Message[], oldest → newest */ ], "hasMore": true }
+```
+
+Page backwards by passing the `createdAt` of the first (oldest) returned message as `before`
+until `hasMore` is `false`. An unparseable `before` returns 400.
+
+### Delete Chat Message
+
+Allowed for the message's author and for owners/admins of the project's team.
+
+```http
+DELETE /api/chat/:projectId/messages/:messageId
+```
+
+**Success Response (200 OK):** `{ "message": "Message deleted" }` — and `chat-message-deleted`
+is broadcast to the project room.
+
+**Errors:** 403 (not the author or a team admin, or no access to the project), 404 (`Message not found`).
+
+Deleting a project deletes its chat messages.
 
 ---
 

@@ -81,6 +81,7 @@ This backend was deliberately built to cover the full stack of a modern distribu
 | **Container orchestration** | Programmatic control of the host Docker Engine — build, run, exec, pause, stop, remove — for 15+ language runtimes, without Kubernetes or a cloud provider. |
 | **Container lifecycle** | On-demand provisioning + a pause → stop → remove state machine driven by activity, balancing startup latency against idle memory. |
 | **Real-time systems** | Socket.io rooms scoped per `team:project`; live file edits, terminal streaming, user presence, and cursor broadcast. |
+| **Team chat** | Persistent per-project chat over Socket.io (`chat-send` / `chat-history` / `chat-typing`) with cursor-paged history, per-socket rate limiting, and REST history + moderation under `/api/chat`. |
 | **Concurrency control** | Pessimistic, TTL-expiring file locks (MongoDB TTL indexes) so a disconnected user can never deadlock a file. |
 | **Race-safe resource allocation** | Dynamic host-port allocation using an atomic TCP-bind probe (`net.createServer`) instead of shelling out — correct under concurrent container creation. |
 | **Auth & security** | JWT over both HTTP headers and the WebSocket handshake, bcrypt password hashing, Helmet headers, CORS allow-listing, request rate limiting, and path-traversal-safe file I/O. |

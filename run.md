@@ -111,3 +111,14 @@ npm start          # node dist/server.js
 Requires Node.js 20+. Reads config from `.env` (see `.env.example` for every
 variable). Server port comes from `PORT` (currently `2000`). Outside production
 the Swagger UI is served at `http://localhost:<PORT>/docs`.
+
+## Running the tests
+
+The integration tests only ever talk to a throwaway MongoDB on port 27018 (pinned in `tests/setup.ts`, never the database from `.env`). Start one, then run the suite:
+
+```bash
+docker run -d --name codex-test-mongo -p 127.0.0.1:27018:27017 mongo:7
+npm test
+```
+
+Without that container the Mongo-backed suites skip and only the unit tests run. `RUN_DOCKER_TESTS=1 npm test` also runs the real-Docker container test (needs the `codex-*` images).
