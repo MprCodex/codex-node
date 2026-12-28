@@ -3,23 +3,48 @@
  * Handles dynamic port allocation and release for containers
  */
 
-const net = require('net');
-const { Models } = require('../models');
-const { portLogger: log } = require('./logger');
+import net from 'node:net';
+import { Models } from '../models';
+import { errorMessage } from './errors';
+import { portLogger as log } from './logger';
 
-class PortManager {
+export interface PortStats {
+  rangeStart: number;
+  rangeEnd: number;
+  totalPorts: number;
+  allocatedCount: number;
+  pendingCount: number;
+  availableCount: number;
+  /** Percentage with two decimals, as a string (e.g. "1.25"). */
+  utilizationPercent: string;
+  allocatedPorts: number[];
+}
+
+export interface PortCleanupResult {
+  cleaned: number;
+  stalePorts: number[];
+}
+
+export class PortManager {
+  portRangeStart: number;
+  portRangeEnd: number;
+  allocatedPorts: Set<number>;
+  /** Ports being allocated (not yet confirmed) */
+  pendingPorts: Set<number>;
+  initialized: boolean;
+
   constructor() {
-    this.portRangeStart = parseInt(process.env.PORT_RANGE_START) || 10000;
-    this.portRangeEnd = parseInt(process.env.PORT_RANGE_END) || 20000;
+    this.portRangeStart = parseInt(process.env.PORT_RANGE_START ?? '') || 10000;
+    this.portRangeEnd = parseInt(process.env.PORT_RANGE_END ?? '') || 20000;
     this.allocatedPorts = new Set();
-    this.pendingPorts = new Set(); // Ports being allocated (not yet confirmed)
+    this.pendingPorts = new Set();
     this.initialized = false;
   }
 
   /**
    * Initialize port manager - load allocated ports from DB
    */
-  async initialize() {
+  async initialize(): Promise<void> {
     if (this.initialized) return;
 
     try {
@@ -50,7 +75,7 @@ class PortManager {
       log.info(`Initialized with ${this.allocatedPorts.size} allocated ports`);
       log.info(`Port range: ${this.portRangeStart} - ${this.portRangeEnd}`);
     } catch (error) {
-      log.error(`Initialization failed: ${error.message}`);
+      log.error(`Initialization failed: ${errorMessage(error)}`);
       // Continue anyway with empty set
       this.initialized = true;
     }
@@ -58,9 +83,8 @@ class PortManager {
 
   /**
    * Allocate a free port
-   * @returns {Promise<number>} Allocated port number
    */
-  async allocatePort() {
+  async allocatePort(): Promise<number> {
     await this.initialize();
 
     for (let port = this.portRangeStart; port <= this.portRangeEnd; port++) {
@@ -75,7 +99,7 @@ class PortManager {
       try {
         // Verify port is actually available on the system
         const isAvailable = await this.isPortAvailable(port);
-        
+
         if (isAvailable) {
           // Move from pending to allocated
           this.pendingPorts.delete(port);
@@ -89,7 +113,7 @@ class PortManager {
         }
       } catch (error) {
         this.pendingPorts.delete(port);
-        log.error(`Error checking port ${port}: ${error.message}`);
+        log.error(`Error checking port ${port}: ${errorMessage(error)}`);
       }
     }
 
@@ -97,10 +121,10 @@ class PortManager {
   }
 
   /**
-   * Release a port back to the pool
-   * @param {number} port - Port to release
+   * Release a port back to the pool.
+   * Accepts null/undefined (DB fields are nullable) and ignores them with a warning.
    */
-  releasePort(port) {
+  releasePort(port: number | null | undefined): void {
     if (typeof port !== 'number' || isNaN(port)) {
       log.warn(`Invalid port to release: ${port}`);
       return;
@@ -124,16 +148,15 @@ class PortManager {
    * guards against collisions; this bind test is a cheap, dependency-free
    * sanity check that works identically on every platform.
    *
-   * @param {number} port - Port to check
-   * @returns {Promise<boolean>} True if the port can be bound
+   * @returns True if the port can be bound
    */
-  async isPortAvailable(port) {
-    return new Promise((resolve) => {
+  async isPortAvailable(port: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
       const tester = net.createServer();
       let settled = false;
-      const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+      const done = (val: boolean): void => { if (!settled) { settled = true; resolve(val); } };
 
-      tester.once('error', (err) => {
+      tester.once('error', (err: NodeJS.ErrnoException) => {
         // Only a real "in use"/"forbidden" bind means unavailable. For any
         // other (unexpected) error, fail OPEN → report available, because the
         // authoritative check is the host docker daemon: `docker run -p` will
@@ -157,10 +180,9 @@ class PortManager {
 
   /**
    * Reserve a specific port
-   * @param {number} port - Port to reserve
-   * @returns {boolean} Whether reservation was successful
+   * @returns Whether reservation was successful
    */
-  reservePort(port) {
+  reservePort(port: number): boolean {
     if (this.allocatedPorts.has(port) || this.pendingPorts.has(port)) {
       return false;
     }
@@ -170,18 +192,15 @@ class PortManager {
 
   /**
    * Check if a port is allocated
-   * @param {number} port - Port to check
-   * @returns {boolean}
    */
-  isAllocated(port) {
+  isAllocated(port: number): boolean {
     return this.allocatedPorts.has(port) || this.pendingPorts.has(port);
   }
 
   /**
    * Get port statistics
-   * @returns {Object}
    */
-  getStats() {
+  getStats(): PortStats {
     const totalPorts = this.portRangeEnd - this.portRangeStart + 1;
     const allocatedCount = this.allocatedPorts.size;
     const pendingCount = this.pendingPorts.size;
@@ -203,15 +222,17 @@ class PortManager {
    * Clean up stale port allocations
    * Should be called periodically
    */
-  async cleanup() {
+  async cleanup(): Promise<PortCleanupResult> {
     const activeContainers = await Models.containerMappings().find({
       status: { $in: ['active', 'idle', 'paused'] }
     }).toArray();
 
-    const activePorts = new Set(activeContainers.map(c => c.hostPort).filter(Boolean));
+    const activePorts = new Set(
+      activeContainers.map(c => c.hostPort).filter((p): p is number => Boolean(p))
+    );
 
     // Find ports that are allocated but not in use
-    const stalePorts = [];
+    const stalePorts: number[] = [];
     for (const port of this.allocatedPorts) {
       if (!activePorts.has(port)) {
         // Verify it's actually not in use by system
@@ -235,7 +256,7 @@ class PortManager {
   /**
    * Reset the port manager (for testing)
    */
-  reset() {
+  reset(): void {
     this.allocatedPorts.clear();
     this.pendingPorts.clear();
     this.initialized = false;
@@ -245,4 +266,4 @@ class PortManager {
 // Singleton instance
 const portManager = new PortManager();
 
-module.exports = portManager;
+export default portManager;

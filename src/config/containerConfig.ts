@@ -3,24 +3,102 @@
  * Defines pool sizes, image names, and container settings for each supported framework
  */
 
-const containerConfig = {
+export const CONTAINER_TYPES = [
+  'python', 'nextjs', 'nodejs',
+  'c', 'cpp', 'csharp', 'java',
+  'react', 'angular', 'go', 'ruby',
+  'php', 'htmlcss', 'kotlin', 'django'
+] as const;
+
+/** A framework/language that has its own Docker image. */
+export type ContainerType = (typeof CONTAINER_TYPES)[number];
+
+export interface ContainerHealthCheck {
+  endpoint: string;
+  ports: number[];
+}
+
+export interface FrameworkContainerConfig {
+  exposedPorts: number[];
+  workDir: string;
+  shell: string;
+  defaultCommand: string;
+  healthCheck: ContainerHealthCheck | null;
+  environment: Record<string, string>;
+}
+
+export interface PortAllocationConfig {
+  startPort: number;
+  endPort: number;
+  /** Ports to skip */
+  reservedPorts: number[];
+}
+
+export interface ContainerLifecycleConfig {
+  idleTimeout: number;
+  pauseTimeout: number;
+  stopTimeout: number;
+  healthCheckInterval: number;
+  poolMonitorInterval: number;
+  idleCheckInterval: number;
+}
+
+export interface ContainerNamingConfig {
+  poolPrefix: string;
+  projectPrefix: string;
+  getPoolContainerName: (type: string, id: string) => string;
+  getProjectContainerName: (projectId: string, type: string) => string;
+}
+
+export interface ContainerResourceLimits {
+  memory: string;
+  cpus: string;
+  diskQuota: string;
+}
+
+export interface ContainerNetworkConfig {
+  networkName: string;
+  enableICC: boolean;
+}
+
+export interface ContainerConfig {
+  poolSize: Record<ContainerType, number>;
+  images: Record<ContainerType, string>;
+  containerConfig: Record<ContainerType, FrameworkContainerConfig>;
+  portAllocation: PortAllocationConfig;
+  lifecycle: ContainerLifecycleConfig;
+  naming: ContainerNamingConfig;
+  resourceLimits: ContainerResourceLimits;
+  network: ContainerNetworkConfig;
+  supportedTypes: ContainerType[];
+  typeAliases: Record<string, ContainerType>;
+  getContainerType(projectType: string): ContainerType;
+  getImage(projectType: string): string;
+  getConfig(projectType: string): FrameworkContainerConfig;
+  isSupported(projectType: string): boolean;
+}
+
+const isContainerType = (value: string): value is ContainerType =>
+  (CONTAINER_TYPES as readonly string[]).includes(value);
+
+const containerConfig: ContainerConfig = {
   // Container pool sizes for each framework type
   poolSize: {
-    python: parseInt(process.env.POOL_SIZE_PYTHON) || 3,
-    nextjs: parseInt(process.env.POOL_SIZE_NEXTJS) || 3,
-    nodejs: parseInt(process.env.POOL_SIZE_NODEJS) || 3,
-    c: parseInt(process.env.POOL_SIZE_C) || 2,
-    cpp: parseInt(process.env.POOL_SIZE_CPP) || 2,
-    csharp: parseInt(process.env.POOL_SIZE_CSHARP) || 2,
-    java: parseInt(process.env.POOL_SIZE_JAVA) || 2,
-    react: parseInt(process.env.POOL_SIZE_REACT) || 2,
-    angular: parseInt(process.env.POOL_SIZE_ANGULAR) || 2,
-    go: parseInt(process.env.POOL_SIZE_GO) || 2,
-    ruby: parseInt(process.env.POOL_SIZE_RUBY) || 2,
-    php: parseInt(process.env.POOL_SIZE_PHP) || 2,
-    htmlcss: parseInt(process.env.POOL_SIZE_HTMLCSS) || 2,
-    kotlin: parseInt(process.env.POOL_SIZE_KOTLIN) || 2,
-    django: parseInt(process.env.POOL_SIZE_DJANGO) || 2
+    python: parseInt(process.env.POOL_SIZE_PYTHON ?? '') || 3,
+    nextjs: parseInt(process.env.POOL_SIZE_NEXTJS ?? '') || 3,
+    nodejs: parseInt(process.env.POOL_SIZE_NODEJS ?? '') || 3,
+    c: parseInt(process.env.POOL_SIZE_C ?? '') || 2,
+    cpp: parseInt(process.env.POOL_SIZE_CPP ?? '') || 2,
+    csharp: parseInt(process.env.POOL_SIZE_CSHARP ?? '') || 2,
+    java: parseInt(process.env.POOL_SIZE_JAVA ?? '') || 2,
+    react: parseInt(process.env.POOL_SIZE_REACT ?? '') || 2,
+    angular: parseInt(process.env.POOL_SIZE_ANGULAR ?? '') || 2,
+    go: parseInt(process.env.POOL_SIZE_GO ?? '') || 2,
+    ruby: parseInt(process.env.POOL_SIZE_RUBY ?? '') || 2,
+    php: parseInt(process.env.POOL_SIZE_PHP ?? '') || 2,
+    htmlcss: parseInt(process.env.POOL_SIZE_HTMLCSS ?? '') || 2,
+    kotlin: parseInt(process.env.POOL_SIZE_KOTLIN ?? '') || 2,
+    django: parseInt(process.env.POOL_SIZE_DJANGO ?? '') || 2
   },
 
   // Docker image names for each framework
@@ -227,30 +305,30 @@ const containerConfig = {
 
   // Port allocation settings
   portAllocation: {
-    startPort: parseInt(process.env.CONTAINER_PORT_START) || 10000,
-    endPort: parseInt(process.env.CONTAINER_PORT_END) || 20000,
+    startPort: parseInt(process.env.CONTAINER_PORT_START ?? '') || 10000,
+    endPort: parseInt(process.env.CONTAINER_PORT_END ?? '') || 20000,
     reservedPorts: [10000] // Ports to skip
   },
 
   // Container lifecycle settings
   lifecycle: {
     // Time in ms before an idle container is paused
-    idleTimeout: parseInt(process.env.CONTAINER_IDLE_TIMEOUT) || 5 * 60 * 1000, // 5 minutes
+    idleTimeout: parseInt(process.env.CONTAINER_IDLE_TIMEOUT ?? '') || 5 * 60 * 1000, // 5 minutes
     
     // Time in ms before a paused container is stopped
-    pauseTimeout: parseInt(process.env.CONTAINER_PAUSE_TIMEOUT) || 30 * 60 * 1000, // 30 minutes
+    pauseTimeout: parseInt(process.env.CONTAINER_PAUSE_TIMEOUT ?? '') || 30 * 60 * 1000, // 30 minutes
     
     // Time in ms before a stopped container is removed
-    stopTimeout: parseInt(process.env.CONTAINER_STOP_TIMEOUT) || 24 * 60 * 60 * 1000, // 24 hours
+    stopTimeout: parseInt(process.env.CONTAINER_STOP_TIMEOUT ?? '') || 24 * 60 * 60 * 1000, // 24 hours
     
     // Interval for health checks (ms)
-    healthCheckInterval: parseInt(process.env.HEALTH_CHECK_INTERVAL) || 60 * 1000, // 1 minute
+    healthCheckInterval: parseInt(process.env.HEALTH_CHECK_INTERVAL ?? '') || 60 * 1000, // 1 minute
     
     // Interval for pool monitoring (ms)
-    poolMonitorInterval: parseInt(process.env.POOL_MONITOR_INTERVAL) || 60 * 1000, // 1 minute
+    poolMonitorInterval: parseInt(process.env.POOL_MONITOR_INTERVAL ?? '') || 60 * 1000, // 1 minute
     
     // Interval for idle container checking (ms)
-    idleCheckInterval: parseInt(process.env.IDLE_CHECK_INTERVAL) || 5 * 60 * 1000 // 5 minutes
+    idleCheckInterval: parseInt(process.env.IDLE_CHECK_INTERVAL ?? '') || 5 * 60 * 1000 // 5 minutes
   },
 
   // Container naming conventions
@@ -289,12 +367,7 @@ const containerConfig = {
   },
 
   // Supported project types
-  supportedTypes: [
-    'python', 'nextjs', 'nodejs',
-    'c', 'cpp', 'csharp', 'java',
-    'react', 'angular', 'go', 'ruby',
-    'php', 'htmlcss', 'kotlin', 'django'
-  ],
+  supportedTypes: [...CONTAINER_TYPES],
   
   // Type aliases for mapping project types to container types
   typeAliases: {
@@ -321,12 +394,10 @@ const containerConfig = {
 
   /**
    * Get the container type for a project type
-   * @param {string} projectType - The project type (e.g., 'flask', 'react')
-   * @returns {string} The container type (e.g., 'python', 'nextjs')
    */
   getContainerType(projectType) {
     const lowerType = projectType.toLowerCase();
-    if (this.supportedTypes.includes(lowerType)) {
+    if (isContainerType(lowerType)) {
       return lowerType;
     }
     return this.typeAliases[lowerType] || 'nodejs'; // Default to nodejs
@@ -334,8 +405,6 @@ const containerConfig = {
 
   /**
    * Get the Docker image for a project type
-   * @param {string} projectType - The project type
-   * @returns {string} The Docker image name
    */
   getImage(projectType) {
     const containerType = this.getContainerType(projectType);
@@ -344,8 +413,6 @@ const containerConfig = {
 
   /**
    * Get container configuration for a project type
-   * @param {string} projectType - The project type
-   * @returns {Object} The container configuration
    */
   getConfig(projectType) {
     const containerType = this.getContainerType(projectType);
@@ -354,14 +421,12 @@ const containerConfig = {
 
   /**
    * Validate if a project type is supported
-   * @param {string} projectType - The project type
-   * @returns {boolean} True if supported
    */
   isSupported(projectType) {
     const lowerType = projectType.toLowerCase();
-    return this.supportedTypes.includes(lowerType) || 
+    return isContainerType(lowerType) ||
            Object.keys(this.typeAliases).includes(lowerType);
   }
 };
 
-module.exports = containerConfig;
+export default containerConfig;
