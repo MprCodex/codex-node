@@ -9,7 +9,7 @@
 
 // ── Secret patterns ───────────────────────────────────────────────────────────
 // Conservative: only redact values that look like real secrets next to a key-like label.
-const SECRET_PATTERNS = [
+const SECRET_PATTERNS: RegExp[] = [
   // API keys / tokens assigned to variables
   /(['"`]?(?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|client[_-]?secret|bearer)['"`]?\s*[:=]\s*)(['"`])[A-Za-z0-9\-._~+/]{16,}(\2)/gi,
   // Bearer header values
@@ -22,16 +22,20 @@ const SECRET_PATTERNS = [
 
 /**
  * Replace detected secrets with "[REDACTED]".
- * @param {string} text
- * @returns {string}
+ * Falsy input is returned unchanged.
  */
-function scrubSecrets(text) {
+export function scrubSecrets(text: string): string {
   if (!text) return text;
   let result = text;
   for (const pattern of SECRET_PATTERNS) {
-    result = result.replace(pattern, (match, prefix, quote, key, suffix) => {
-      // Preserve the label part, only redact the value
-      if (prefix) return `${prefix}${quote}[REDACTED]${quote}`;
+    result = result.replace(pattern, (_match: string, prefix: unknown, quote: unknown) => {
+      // Preserve the label part, only redact the value.
+      // For the patterns without capture groups, String.replace passes
+      // (match, offset, wholeString) — so `prefix` is a number there. The JS
+      // original tested `if (prefix)` and, for any match at offset > 0, spliced
+      // the offset and the WHOLE input (secret included) back into the output.
+      // The typeof guard makes those patterns redact as intended.
+      if (typeof prefix === 'string' && prefix) return `${prefix}${String(quote)}[REDACTED]${String(quote)}`;
       return '[REDACTED]';
     });
   }
@@ -39,19 +43,17 @@ function scrubSecrets(text) {
 }
 
 // ── Context window builder ────────────────────────────────────────────────────
-const MAX_CONTEXT_CHARS = 8000; // ~2 000 tokens — safe for all Groq models
-const WINDOW_LINES = 80;        // lines around cursor
+export const MAX_CONTEXT_CHARS = 8000; // ~2 000 tokens — safe for all Groq models
+const WINDOW_LINES = 80;               // lines around cursor
 
 /**
  * Extract a focused context window from file content centered on `cursorLine`.
  * Marks the cursor position with <CURSOR> on a separate line.
  *
- * @param {string} content   Full file content
- * @param {number} cursorLine 1-based line number
- * @param {number} [windowLines]
- * @returns {string}
+ * @param content     Full file content
+ * @param cursorLine  1-based line number
  */
-function buildContextWindow(content, cursorLine = 1, windowLines = WINDOW_LINES) {
+export function buildContextWindow(content: string, cursorLine = 1, windowLines = WINDOW_LINES): string {
   if (!content) return '';
   const lines = content.split('\n');
   const half = Math.floor(windowLines / 2);
@@ -73,15 +75,8 @@ function buildContextWindow(content, cursorLine = 1, windowLines = WINDOW_LINES)
     : joined;
 }
 
-/**
- * Truncate arbitrary text to a char limit.
- * @param {string} text
- * @param {number} [limit]
- * @returns {string}
- */
-function truncate(text, limit = MAX_CONTEXT_CHARS) {
+/** Truncate arbitrary text to a char limit. */
+export function truncate(text: string, limit = MAX_CONTEXT_CHARS): string {
   if (!text) return '';
   return text.length > limit ? text.slice(0, limit) + '\n... [truncated]' : text;
 }
-
-module.exports = { scrubSecrets, buildContextWindow, truncate, MAX_CONTEXT_CHARS };

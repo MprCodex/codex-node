@@ -14,32 +14,65 @@
  *  - Handles errors gracefully without crashing the socket connection
  */
 
-const { streamCompletion } = require('../completion/completion-service');
-const { explainCode } = require('../explanation/explanation-service');
-const { streamErrorAnalysis } = require('../error-detective/error-detective-service');
-const { authorizeProject } = require('../../sockets/socketAuth');
-const { createLogger } = require('../../utils/logger');
+import { streamCompletion, type CancelToken } from '../completion/completion-service';
+import { explainCode, type ExplainLevel } from '../explanation/explanation-service';
+import { streamErrorAnalysis } from '../error-detective/error-detective-service';
+import { authorizeProject } from '../../sockets/socketAuth';
+import { errorMessage } from '../../utils/errors';
+import { createLogger } from '../../utils/logger';
+import type { AppServer, AppSocket } from '../../types/socket';
 
 const log = createLogger('AI:Socket');
 
+// Client payloads are untrusted: the field types below are what a well-behaved
+// client sends. A malformed value fails inside the handler's try/catch and is
+// reported back on the result event, exactly as before.
+interface AiSuggestPayload {
+  requestId?: string;
+  content?: string;
+  cursorLine?: unknown;
+  language?: string;
+  filepath?: string;
+  projectType?: string;
+}
+
+interface AiExplainPayload {
+  requestId?: string;
+  selection?: string;
+  language?: string;
+  filename?: string;
+  level?: ExplainLevel;
+}
+
+interface AiDebugErrorPayload {
+  requestId?: string;
+  command?: string;
+  stdout?: string;
+  stderr?: string;
+  exitCode?: unknown;
+  filepath?: string;
+  fileContent?: string;
+  language?: string;
+  projectId?: string;
+  cwd?: string;
+  projectType?: string;
+}
+
 /**
  * Per-socket in-flight cancellation tokens.
- * Key: socketId  Value: { cancelled: boolean }
+ * Key: socketId (or `${socketId}:debug`)  Value: { cancelled: boolean }
  */
-const activeTokens = new Map();
+const activeTokens = new Map<string, CancelToken>();
 
 /**
  * Register AI socket event handlers for a single connected socket.
- *
- * @param {import('socket.io').Server} io
- * @param {import('socket.io').Socket} socket
  */
-function registerAIHandlers(io, socket) {
+export function registerAIHandlers(_io: AppServer, socket: AppSocket): void {
 
   // ── ai-suggest ─────────────────────────────────────────────────────────────
   // Payload: { requestId, content, cursorLine, language, filepath, projectType? }
   // Emits:   ai-suggestion { requestId, chunk, isFinal, error? }
-  socket.on('ai-suggest', async (payload) => {
+  socket.on('ai-suggest', async (payload?: AiSuggestPayload | null) => {
     const { requestId, content, cursorLine, language, filepath, projectType } = payload ?? {};
 
     if (!requestId || !content) {
@@ -51,7 +84,7 @@ function registerAIHandlers(io, socket) {
     const existing = activeTokens.get(socket.id);
     if (existing) existing.cancelled = true;
 
-    const cancelToken = { cancelled: false };
+    const cancelToken: CancelToken = { cancelled: false };
     activeTokens.set(socket.id, cancelToken);
 
     log.debug(`ai-suggest  socket=${socket.id}  req=${requestId}  file=${filepath}`);
@@ -73,8 +106,8 @@ function registerAIHandlers(io, socket) {
         socket.emit('ai-suggestion', { requestId, chunk: '', isFinal: true });
       }
     } catch (err) {
-      log.error(`ai-suggest error  socket=${socket.id}: ${err.message}`);
-      socket.emit('ai-suggestion', { requestId, chunk: '', isFinal: true, error: err.message });
+      log.error(`ai-suggest error  socket=${socket.id}: ${errorMessage(err)}`);
+      socket.emit('ai-suggestion', { requestId, chunk: '', isFinal: true, error: errorMessage(err) });
     } finally {
       if (activeTokens.get(socket.id) === cancelToken) {
         activeTokens.delete(socket.id);
@@ -85,7 +118,7 @@ function registerAIHandlers(io, socket) {
   // ── ai-explain ─────────────────────────────────────────────────────────────
   // Payload: { requestId, selection, language, filename, level? }
   // Emits:   ai-explain-result { requestId, explanation, error? }
-  socket.on('ai-explain', async (payload) => {
+  socket.on('ai-explain', async (payload?: AiExplainPayload | null) => {
     const { requestId, selection, language, filename, level } = payload ?? {};
 
     if (!requestId || !selection) {
@@ -104,15 +137,15 @@ function registerAIHandlers(io, socket) {
       });
       socket.emit('ai-explain-result', { requestId, explanation });
     } catch (err) {
-      log.error(`ai-explain error  socket=${socket.id}: ${err.message}`);
-      socket.emit('ai-explain-result', { requestId, explanation: '', error: err.message });
+      log.error(`ai-explain error  socket=${socket.id}: ${errorMessage(err)}`);
+      socket.emit('ai-explain-result', { requestId, explanation: '', error: errorMessage(err) });
     }
   });
 
   // ── ai-debug-error ─────────────────────────────────────────────────────────
   // Payload: { requestId, command, stdout, stderr, exitCode, filepath, fileContent, language, projectId?, cwd?, projectType? }
   // Emits:   ai-error-fix { requestId, chunk, isFinal, error? }
-  socket.on('ai-debug-error', async (payload) => {
+  socket.on('ai-debug-error', async (payload?: AiDebugErrorPayload | null) => {
     const {
       requestId,
       command,
@@ -132,7 +165,7 @@ function registerAIHandlers(io, socket) {
       return;
     }
 
-    const cancelToken = { cancelled: false };
+    const cancelToken: CancelToken = { cancelled: false };
     // Use a separate slot for debug requests so they don't cancel completion streams
     const debugKey = `${socket.id}:debug`;
     const existingDebug = activeTokens.get(debugKey);
@@ -142,8 +175,8 @@ function registerAIHandlers(io, socket) {
     // Get container ID from project for live filesystem access.
     // AUTHZ — verify the caller is a member of the project's team before
     // touching the container; ai-debug-error otherwise leaks workspace listings.
-    let containerId = null;
-    const effectiveProjectId = projectId || socket.projectId;
+    let containerId: string | null = null;
+    const effectiveProjectId = projectId || socket.data.projectId;
     if (effectiveProjectId) {
       const ctx = await authorizeProject(socket, effectiveProjectId);
       if (!ctx) {
@@ -156,7 +189,7 @@ function registerAIHandlers(io, socket) {
     }
 
     // Use cwd from payload, socket state, or default
-    const effectiveCwd = cwd || socket.terminalCwd || '/workspace';
+    const effectiveCwd = cwd || socket.data.terminalCwd || '/workspace';
 
     log.debug(`ai-debug-error  socket=${socket.id}  req=${requestId}  exit=${exitCode}  project=${effectiveProjectId || 'none'}  cwd=${effectiveCwd}`);
 
@@ -183,8 +216,8 @@ function registerAIHandlers(io, socket) {
         socket.emit('ai-error-fix', { requestId, chunk: '', isFinal: true });
       }
     } catch (err) {
-      log.error(`ai-debug-error error  socket=${socket.id}: ${err.message}`);
-      socket.emit('ai-error-fix', { requestId, chunk: '', isFinal: true, error: err.message });
+      log.error(`ai-debug-error error  socket=${socket.id}: ${errorMessage(err)}`);
+      socket.emit('ai-error-fix', { requestId, chunk: '', isFinal: true, error: errorMessage(err) });
     } finally {
       if (activeTokens.get(debugKey) === cancelToken) {
         activeTokens.delete(debugKey);
@@ -200,5 +233,3 @@ function registerAIHandlers(io, socket) {
     if (debugToken) { debugToken.cancelled = true; activeTokens.delete(`${socket.id}:debug`); }
   });
 }
-
-module.exports = { registerAIHandlers };

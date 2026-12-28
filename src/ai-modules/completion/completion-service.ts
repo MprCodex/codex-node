@@ -5,29 +5,41 @@
  * Designed for low-latency, debounced calls from the Monaco editor.
  */
 
-const { stream, MODELS } = require('../core/groq-client');
-const { buildCompletionPrompt } = require('../core/prompt-builder');
-const { scrubSecrets, buildContextWindow } = require('../core/sanitizer');
-const { createLogger } = require('../../utils/logger');
+import { stream, MODELS, type CancelToken } from '../core/groq-client';
+import { buildCompletionPrompt } from '../core/prompt-builder';
+import { scrubSecrets, buildContextWindow } from '../core/sanitizer';
+import { createLogger } from '../../utils/logger';
 
 const log = createLogger('AI:Completion');
 
 const MAX_COMPLETION_TOKENS = parseInt(process.env.AI_MAX_COMPLETION_TOKENS || '256', 10);
 
+export type { CancelToken };
+
+export interface StreamCompletionParams {
+  /** Full file content (will be windowed) */
+  content: string;
+  /** 1-based cursor line */
+  cursorLine: number;
+  /** Language id (e.g. 'python', 'typescript') */
+  language: string;
+  /** File path (for context in prompt) */
+  filepath: string;
+  /** Project type hint */
+  projectType?: string;
+  cancelToken?: CancelToken | null;
+}
+
 /**
- * Stream an inline code completion.
- *
- * @param {object} params
- * @param {string}  params.content       Full file content (will be windowed)
- * @param {number}  params.cursorLine    1-based cursor line
- * @param {string}  params.language      Language id (e.g. 'python', 'typescript')
- * @param {string}  params.filepath      File path (for context in prompt)
- * @param {string}  [params.projectType] Project type hint
- * @param {object}  [params.cancelToken] `{ cancelled: false }` — set `.cancelled = true` to abort
- *
- * @yields {string} Completion text chunks
+ * Stream an inline code completion. Yields completion text chunks.
  */
-async function* streamCompletion({ content, cursorLine, language, filepath, projectType, cancelToken }) {
+export async function* streamCompletion({
+  content,
+  cursorLine,
+  language,
+  filepath,
+  cancelToken,
+}: StreamCompletionParams): AsyncGenerator<string> {
   log.debug(`streamCompletion  file=${filepath}  line=${cursorLine}  lang=${language}`);
 
   // 1. Build context window around cursor
@@ -58,5 +70,3 @@ async function* streamCompletion({ content, cursorLine, language, filepath, proj
 
   log.debug(`streamCompletion done  chars=${totalChars}`);
 }
-
-module.exports = { streamCompletion };

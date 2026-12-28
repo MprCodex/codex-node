@@ -23,9 +23,10 @@
  * }
  */
 
-const fs = require('fs').promises;
-const path = require('path');
-const { createLogger } = require('../../utils/logger');
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { createLogger } from '../../utils/logger';
+import { errorMessage } from '../../utils/errors';
 
 const log = createLogger('AI:LangMem');
 
@@ -34,6 +35,54 @@ const DATA_DIR = path.resolve(
     path.join(process.cwd(), 'data', 'langmem')
 );
 
+export interface ErrorHistoryEntry {
+  timestamp: string;
+  command: string;
+  errorType: string;
+  diagnosis: string;
+  solution: string;
+  correctCommand: string | null;
+}
+
+/** Input to recordError — the entry minus the fields langmem fills in. */
+export interface ErrorRecordInput {
+  command: string;
+  errorType: string;
+  diagnosis: string;
+  solution: string;
+  correctCommand?: string | null;
+}
+
+export interface ProjectStructure {
+  rootPath?: string;
+  entryPoint?: string;
+  packageManager?: string;
+  mainFiles?: string[];
+  capturedAt?: string;
+  [key: string]: unknown;
+}
+
+export interface DirectoryListing {
+  dirs: string[];
+  files: string[];
+}
+
+export interface DirectorySnapshot extends DirectoryListing {
+  capturedAt: string;
+}
+
+export interface LangMemContext {
+  errorHistory: ErrorHistoryEntry[];
+  projectStructure: ProjectStructure | null;
+  /** keyed by absolute path */
+  directorySnapshots: Record<string, DirectorySnapshot>;
+  commonPatterns: unknown[];
+  updatedAt: string;
+}
+
+const errorCode = (err: unknown): unknown =>
+  err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+
 const MAX_ERROR_HISTORY = 10;   // Keep last N errors per project
 const MAX_DIR_SNAPSHOTS = 20;   // Keep at most N directory path snapshots
 const MAX_CONTEXT_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -41,12 +90,12 @@ const MAX_CONTEXT_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 /**
  * Ensure the data directory exists.
  */
-async function ensureDataDir() {
+async function ensureDataDir(): Promise<void> {
   try {
     await fs.mkdir(DATA_DIR, { recursive: true });
   } catch (err) {
-    if (err.code !== 'EEXIST') {
-      log.error(`Failed to create langmem data directory: ${err.message}`);
+    if (errorCode(err) !== 'EEXIST') {
+      log.error(`Failed to create langmem data directory: ${errorMessage(err)}`);
     }
   }
 }
@@ -59,29 +108,23 @@ async function ensureDataDir() {
  */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function isValidProjectId(projectId) {
+function isValidProjectId(projectId: unknown): projectId is string {
   return typeof projectId === 'string' && UUID_RE.test(projectId);
 }
 
 /**
  * Get the path to a project's context file.
  * Throws if projectId is not a UUID — defense in depth against caller bugs.
- * @param {string} projectId
- * @returns {string}
  */
-function getContextPath(projectId) {
+function getContextPath(projectId: string): string {
   if (!isValidProjectId(projectId)) {
     throw new Error(`langmem: invalid projectId (expected UUID): ${projectId}`);
   }
   return path.join(DATA_DIR, `${projectId}.json`);
 }
 
-/**
- * Load context for a project.
- * @param {string} projectId
- * @returns {Promise<object>} Project context
- */
-async function loadContext(projectId) {
+/** Load context for a project. */
+export async function loadContext(projectId: string): Promise<LangMemContext> {
   if (!isValidProjectId(projectId)) return createEmptyContext();
 
   await ensureDataDir();
@@ -89,7 +132,7 @@ async function loadContext(projectId) {
 
   try {
     const data = await fs.readFile(contextPath, 'utf-8');
-    const context = JSON.parse(data);
+    const context = JSON.parse(data) as LangMemContext;
 
     // Prune old entries
     const now = Date.now();
@@ -101,20 +144,16 @@ async function loadContext(projectId) {
 
     return context;
   } catch (err) {
-    if (err.code === 'ENOENT') {
+    if (errorCode(err) === 'ENOENT') {
       return createEmptyContext();
     }
-    log.warn(`Failed to load context for ${projectId}: ${err.message}`);
+    log.warn(`Failed to load context for ${projectId}: ${errorMessage(err)}`);
     return createEmptyContext();
   }
 }
 
-/**
- * Save context for a project.
- * @param {string} projectId
- * @param {object} context
- */
-async function saveContext(projectId, context) {
+/** Save context for a project. */
+export async function saveContext(projectId: string, context: LangMemContext): Promise<void> {
   if (!isValidProjectId(projectId)) return;
 
   await ensureDataDir();
@@ -125,15 +164,12 @@ async function saveContext(projectId, context) {
     await fs.writeFile(contextPath, JSON.stringify(context, null, 2));
     log.debug(`Saved context for project ${projectId}`);
   } catch (err) {
-    log.error(`Failed to save context for ${projectId}: ${err.message}`);
+    log.error(`Failed to save context for ${projectId}: ${errorMessage(err)}`);
   }
 }
 
-/**
- * Create an empty context object.
- * @returns {object}
- */
-function createEmptyContext() {
+/** Create an empty context object. */
+function createEmptyContext(): LangMemContext {
   return {
     errorHistory: [],
     projectStructure: null,
@@ -143,22 +179,13 @@ function createEmptyContext() {
   };
 }
 
-/**
- * Record an error and its solution for future reference.
- * @param {string} projectId
- * @param {object} errorData
- * @param {string} errorData.command - The failed command
- * @param {string} errorData.errorType - Type of error (e.g., "syntax", "command", "dependency")
- * @param {string} errorData.diagnosis - AI diagnosis
- * @param {string} errorData.solution - The solution provided
- * @param {string} [errorData.correctCommand] - The correct command if applicable
- */
-async function recordError(projectId, errorData) {
+/** Record an error and its solution for future reference. */
+export async function recordError(projectId: string, errorData: ErrorRecordInput): Promise<void> {
   if (!projectId) return;
 
   const context = await loadContext(projectId);
 
-  const entry = {
+  const entry: ErrorHistoryEntry = {
     timestamp: new Date().toISOString(),
     command: errorData.command,
     errorType: errorData.errorType,
@@ -176,12 +203,8 @@ async function recordError(projectId, errorData) {
   await saveContext(projectId, context);
 }
 
-/**
- * Update the stored project structure metadata.
- * @param {string} projectId
- * @param {object} structure - Project structure info (files, dirs, etc.)
- */
-async function updateProjectStructure(projectId, structure) {
+/** Update the stored project structure metadata (files, dirs, etc.). */
+export async function updateProjectStructure(projectId: string, structure: ProjectStructure): Promise<void> {
   if (!projectId || !structure) return;
 
   const context = await loadContext(projectId);
@@ -196,11 +219,9 @@ async function updateProjectStructure(projectId, structure) {
  * Save a live directory listing snapshot for a given path.
  * This is the primary source of truth for directory contents.
  *
- * @param {string} projectId
- * @param {string} dirPath - Absolute path inside the container (e.g. /workspace)
- * @param {{ dirs: string[], files: string[] }} listing
+ * @param dirPath Absolute path inside the container (e.g. /workspace)
  */
-async function updateDirectorySnapshot(projectId, dirPath, listing) {
+export async function updateDirectorySnapshot(projectId: string, dirPath: string, listing: DirectoryListing): Promise<void> {
   if (!projectId || !dirPath || !listing) return;
 
   const context = await loadContext(projectId);
@@ -218,10 +239,11 @@ async function updateDirectorySnapshot(projectId, dirPath, listing) {
   // Evict oldest entries if over the limit
   const keys = Object.keys(context.directorySnapshots);
   if (keys.length > MAX_DIR_SNAPSHOTS) {
+    const snapshots = context.directorySnapshots;
     keys
-      .sort((a, b) => new Date(context.directorySnapshots[a].capturedAt) - new Date(context.directorySnapshots[b].capturedAt))
+      .sort((a, b) => new Date(snapshots[a].capturedAt).getTime() - new Date(snapshots[b].capturedAt).getTime())
       .slice(0, keys.length - MAX_DIR_SNAPSHOTS)
-      .forEach((k) => delete context.directorySnapshots[k]);
+      .forEach((k) => delete snapshots[k]);
   }
 
   await saveContext(projectId, context);
@@ -230,11 +252,10 @@ async function updateDirectorySnapshot(projectId, dirPath, listing) {
 
 /**
  * Get relevant past errors that might help diagnose current error.
- * @param {string} projectId
- * @param {string} errorSignature - A hash/signature of the current error
- * @returns {Promise<object[]>} Related past errors
+ * @param _errorSignature A hash/signature of the current error (currently unused)
+ * @returns Related past errors
  */
-async function getRelevantHistory(projectId, errorSignature) {
+export async function getRelevantHistory(projectId: string, _errorSignature?: string): Promise<ErrorHistoryEntry[]> {
   if (!projectId) return [];
 
   const context = await loadContext(projectId);
@@ -245,15 +266,14 @@ async function getRelevantHistory(projectId, errorSignature) {
  * Build context string for the AI prompt from persisted langmem data.
  * This supplements the live directory listing fetched at request time.
  *
- * @param {string} projectId
- * @param {string} [currentCwd] - The cwd for the current request, to prioritise that snapshot
- * @returns {Promise<string>} Context string for the prompt
+ * @param currentCwd The cwd for the current request, to prioritise that snapshot
+ * @returns Context string for the prompt
  */
-async function buildContextForPrompt(projectId, currentCwd) {
+export async function buildContextForPrompt(projectId: string, currentCwd?: string): Promise<string> {
   if (!projectId) return '';
 
   const context = await loadContext(projectId);
-  const parts = [];
+  const parts: string[] = [];
 
   // Add project structure metadata if available
   if (context.projectStructure) {
@@ -305,13 +325,3 @@ async function buildContextForPrompt(projectId, currentCwd) {
 
   return parts.join('\n');
 }
-
-module.exports = {
-  loadContext,
-  saveContext,
-  recordError,
-  updateProjectStructure,
-  updateDirectorySnapshot,
-  getRelevantHistory,
-  buildContextForPrompt,
-};

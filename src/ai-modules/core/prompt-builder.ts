@@ -6,13 +6,40 @@
  * scattered across service files) makes them easy to tune independently.
  */
 
+import type { ChatMessage } from './groq-client';
+
+export interface CompletionPromptParams {
+  contextWindow: string;
+  language?: string;
+  filepath?: string;
+  maxTokens?: number;
+}
+
+export type ExplainLevel = 'brief' | 'detailed' | 'withExamples';
+
+export interface ExplainPromptParams {
+  selection: string;
+  language?: string;
+  filename?: string;
+  level?: ExplainLevel;
+}
+
+export interface ErrorDetectivePromptParams {
+  command: string;
+  stdout?: string;
+  stderr?: string;
+  exitCode?: number | null;
+  filepath?: string;
+  fileContent?: string;
+  language?: string;
+  projectType?: string;
+  projectContext?: string;
+  projectRoot?: string;
+}
+
 // ── Feature 1 — Inline code completion ───────────────────────────────────────
-/**
- * Build messages for a single-completion request.
- * @param {{ contextWindow: string, language: string, filepath: string, maxTokens?: number }} p
- * @returns {Array<{role: string, content: string}>}
- */
-function buildCompletionPrompt({ contextWindow, language, filepath, maxTokens = 256 }) {
+/** Build messages for a single-completion request. */
+export function buildCompletionPrompt({ contextWindow, language, filepath }: CompletionPromptParams): ChatMessage[] {
   return [
     {
       role: 'system',
@@ -38,12 +65,8 @@ function buildCompletionPrompt({ contextWindow, language, filepath, maxTokens = 
 }
 
 // ── Feature 2 — Code explanation / documentation ──────────────────────────────
-/**
- * @param {{ selection: string, language: string, filename: string, level: 'brief'|'detailed'|'withExamples' }} p
- * @returns {Array<{role: string, content: string}>}
- */
-function buildExplainPrompt({ selection, language, filename, level = 'brief' }) {
-  const depthInstructions = {
+export function buildExplainPrompt({ selection, language, filename, level = 'brief' }: ExplainPromptParams): ChatMessage[] {
+  const depthInstructions: Record<ExplainLevel, string[]> = {
     brief: [
       'Explain what this code does in 2-3 sentences.',
       'Focus on the intent, not implementation details.',
@@ -86,13 +109,7 @@ function buildExplainPrompt({ selection, language, filename, level = 'brief' }) 
 }
 
 // ── Feature 3 — AI Error Detective ───────────────────────────────────────────
-/**
- * @param {{ command: string, stdout: string, stderr: string, exitCode: number,
- *           filepath: string, fileContent: string, language: string, projectType?: string,
- *           projectContext?: string, projectRoot?: string }} p
- * @returns {Array<{role: string, content: string}>}
- */
-function buildErrorDetectivePrompt({
+export function buildErrorDetectivePrompt({
   command,
   stdout,
   stderr,
@@ -103,7 +120,7 @@ function buildErrorDetectivePrompt({
   projectType,
   projectContext,
   projectRoot,
-}) {
+}: ErrorDetectivePromptParams): ChatMessage[] {
   // Determine relative path for cleaner display
   const displayPath = filepath && projectRoot
     ? filepath.replace(projectRoot, '').replace(/^\//, '')
@@ -172,5 +189,3 @@ function buildErrorDetectivePrompt({
     },
   ];
 }
-
-module.exports = { buildCompletionPrompt, buildExplainPrompt, buildErrorDetectivePrompt };

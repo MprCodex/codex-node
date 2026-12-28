@@ -5,28 +5,33 @@
  * Uses the smarter model (non-streaming) for higher-quality output.
  */
 
-const { complete, MODELS } = require('../core/groq-client');
-const { buildExplainPrompt } = require('../core/prompt-builder');
-const { scrubSecrets, truncate } = require('../core/sanitizer');
-const { createLogger } = require('../../utils/logger');
+import { complete, MODELS } from '../core/groq-client';
+import { buildExplainPrompt } from '../core/prompt-builder';
+import { scrubSecrets, truncate } from '../core/sanitizer';
+import { createLogger } from '../../utils/logger';
 
 const log = createLogger('AI:Explanation');
 
 const MAX_SELECTION_CHARS = 4000; // ~1 000 tokens — generous for most selections
 const MAX_EXPLAIN_TOKENS = parseInt(process.env.AI_MAX_EXPLAIN_TOKENS || '512', 10);
 
+/** Explanation depth */
+export type ExplainLevel = 'brief' | 'detailed' | 'withExamples';
+
+export interface ExplainCodeParams {
+  /** The selected source code */
+  selection: string;
+  /** Language id */
+  language: string;
+  /** File name (for context) */
+  filename: string;
+  level?: ExplainLevel;
+}
+
 /**
- * Generate an explanation for a code selection.
- *
- * @param {object} params
- * @param {string}  params.selection  The selected source code
- * @param {string}  params.language   Language id
- * @param {string}  params.filename   File name (for context)
- * @param {'brief'|'detailed'|'withExamples'} [params.level]  Explanation depth
- *
- * @returns {Promise<string>} Plain-text explanation
+ * Generate a plain-text explanation for a code selection.
  */
-async function explainCode({ selection, language, filename, level = 'brief' }) {
+export async function explainCode({ selection, language, filename, level = 'brief' }: ExplainCodeParams): Promise<string> {
   log.debug(`explainCode  file=${filename}  lang=${language}  level=${level}`);
 
   if (!selection || selection.trim().length === 0) {
@@ -52,5 +57,3 @@ async function explainCode({ selection, language, filename, level = 'brief' }) {
   log.debug(`explainCode done  chars=${explanation.length}`);
   return explanation;
 }
-
-module.exports = { explainCode };

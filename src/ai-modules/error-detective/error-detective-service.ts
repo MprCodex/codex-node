@@ -16,13 +16,14 @@
  *   - ```fix```: The corrected code (for code errors)
  */
 
-const { stream, MODELS } = require('../core/groq-client');
-const { buildErrorDetectivePrompt } = require('../core/prompt-builder');
-const { scrubSecrets, truncate } = require('../core/sanitizer');
-const langmem = require('../core/langmem');
-const { Models } = require('../../models');
-const DockerUtils = require('../../utils/docker');
-const { createLogger } = require('../../utils/logger');
+import { stream, MODELS, type CancelToken } from '../core/groq-client';
+import { buildErrorDetectivePrompt } from '../core/prompt-builder';
+import { scrubSecrets, truncate } from '../core/sanitizer';
+import * as langmem from '../core/langmem';
+import { Models } from '../../models';
+import DockerUtils from '../../utils/docker';
+import { errorMessage } from '../../utils/errors';
+import { createLogger } from '../../utils/logger';
 
 const log = createLogger('AI:ErrorDetective');
 
@@ -30,12 +31,58 @@ const MAX_FILE_CHARS = 5000;    // limit file content sent to Groq
 const MAX_OUTPUT_CHARS = 2000;  // limit terminal output sent to Groq
 const MAX_FIX_TOKENS = parseInt(process.env.AI_MAX_FIX_TOKENS || '1024', 10);
 
+interface ProjectMetadataSummary {
+  name: string;
+  type: string;
+  language: string;
+  rootPath: string | null;
+  entryPoint: string | null;
+  packageManager: string | null;
+}
+
+interface DirectoryListing {
+  files: string[];
+  dirs: string[];
+}
+
+export interface ParsedErrorResponse {
+  diagnosis: string;
+  fix: string;
+  command: string | null;
+  code: string | null;
+}
+
+export interface StreamErrorAnalysisParams {
+  /** The failed shell command */
+  command: string;
+  /** Terminal stdout */
+  stdout: string;
+  /** Terminal stderr */
+  stderr: string;
+  /** Non-zero exit code */
+  exitCode: number;
+  /** Currently open file path */
+  filepath: string;
+  /** Currently open file content */
+  fileContent: string;
+  /** Language of the open file */
+  language: string;
+  /** Project ID for context retrieval */
+  projectId?: string | null;
+  /** Container ID for live filesystem access */
+  containerId?: string | null;
+  /** Current working directory in container */
+  cwd?: string;
+  /** Project type hint */
+  projectType?: string;
+  /** `{ cancelled: false }` to abort */
+  cancelToken?: CancelToken | null;
+}
+
 /**
  * Fetch project metadata from MongoDB for context.
- * @param {string} projectId
- * @returns {Promise<object|null>}
  */
-async function getProjectMetadata(projectId) {
+async function getProjectMetadata(projectId: string): Promise<ProjectMetadataSummary | null> {
   if (!projectId) return null;
 
   try {
@@ -51,17 +98,15 @@ async function getProjectMetadata(projectId) {
       packageManager: project.metadata?.packageManager || null,
     };
   } catch (err) {
-    log.warn(`Failed to fetch project metadata: ${err.message}`);
+    log.warn(`Failed to fetch project metadata: ${errorMessage(err)}`);
     return null;
   }
 }
 
 /**
  * Get project file structure for context.
- * @param {string} projectId
- * @returns {Promise<string[]>}
  */
-async function getProjectFiles(projectId) {
+async function getProjectFiles(projectId: string): Promise<string[]> {
   if (!projectId) return [];
 
   try {
@@ -70,9 +115,9 @@ async function getProjectFiles(projectId) {
       { projection: { path: 1, name: 1 } }
     ).limit(20).toArray();
 
-    return files.map((f) => f.path || f.name);
+    return files.map((f) => f.path || f.name || '');
   } catch (err) {
-    log.warn(`Failed to fetch project files: ${err.message}`);
+    log.warn(`Failed to fetch project files: ${errorMessage(err)}`);
     return [];
   }
 }
@@ -80,11 +125,9 @@ async function getProjectFiles(projectId) {
 /**
  * Get LIVE directory listing from the container.
  * This is crucial for suggesting correct file/folder names.
- * @param {string} containerId
- * @param {string} cwd - Current working directory in the container
- * @returns {Promise<{ files: string[], dirs: string[] }>}
+ * @param cwd Current working directory in the container
  */
-async function getContainerDirectoryListing(containerId, cwd) {
+async function getContainerDirectoryListing(containerId: string, cwd: string): Promise<DirectoryListing> {
   if (!containerId || !cwd) return { files: [], dirs: [] };
 
   try {
@@ -100,8 +143,8 @@ async function getContainerDirectoryListing(containerId, cwd) {
 
     // Drop the totals line that `ls -la` prints first.
     const lines = result.stdout.trim().split('\n').filter(Boolean).slice(1);
-    const files = [];
-    const dirs = [];
+    const files: string[] = [];
+    const dirs: string[] = [];
 
     for (const line of lines) {
       // Parse ls -la output: drwxr-xr-x 2 root root 4096 Feb 28 10:00 dirname
@@ -120,17 +163,15 @@ async function getContainerDirectoryListing(containerId, cwd) {
 
     return { files, dirs };
   } catch (err) {
-    log.warn(`Failed to get container directory listing: ${err.message}`);
+    log.warn(`Failed to get container directory listing: ${errorMessage(err)}`);
     return { files: [], dirs: [] };
   }
 }
 
 /**
  * Parse the AI response to extract command and fix blocks.
- * @param {string} fullResponse
- * @returns {{ diagnosis: string, fix: string, command: string|null, code: string|null }}
  */
-function parseResponse(fullResponse) {
+export function parseResponse(fullResponse: string): ParsedErrorResponse {
   const diagnosisMatch = fullResponse.match(/DIAGNOSIS:\s*(.+?)(?=\n|FIX:|$)/s);
   const fixMatch = fullResponse.match(/FIX:\s*(.+?)(?=```|$)/s);
   const commandMatch = fullResponse.match(/```command\n([\s\S]+?)```/);
@@ -146,12 +187,8 @@ function parseResponse(fullResponse) {
 
 /**
  * Determine error type from stderr/stdout content.
- * @param {string} stderr
- * @param {string} stdout
- * @param {string} command
- * @returns {string}
  */
-function classifyError(stderr, stdout, command) {
+function classifyError(stderr: string, stdout: string, _command: string): string {
   const combined = `${stderr} ${stdout}`.toLowerCase();
 
   if (combined.includes('command not found') || combined.includes('not recognized')) {
@@ -183,25 +220,9 @@ function classifyError(stderr, stdout, command) {
 }
 
 /**
- * Stream an error diagnosis and suggested fix.
- *
- * @param {object} params
- * @param {string}  params.command       The failed shell command
- * @param {string}  params.stdout        Terminal stdout
- * @param {string}  params.stderr        Terminal stderr
- * @param {number}  params.exitCode      Non-zero exit code
- * @param {string}  params.filepath      Currently open file path
- * @param {string}  params.fileContent   Currently open file content
- * @param {string}  params.language      Language of the open file
- * @param {string}  [params.projectId]   Project ID for context retrieval
- * @param {string}  [params.containerId] Container ID for live filesystem access
- * @param {string}  [params.cwd]         Current working directory in container
- * @param {string}  [params.projectType] Project type hint
- * @param {object}  [params.cancelToken] `{ cancelled: false }` to abort
- *
- * @yields {{ chunk: string, metadata?: object }} Streaming response chunks with optional metadata
+ * Stream an error diagnosis and suggested fix. Yields response text chunks.
  */
-async function* streamErrorAnalysis({
+export async function* streamErrorAnalysis({
   command,
   stdout,
   stderr,
@@ -214,7 +235,7 @@ async function* streamErrorAnalysis({
   cwd,
   projectType,
   cancelToken,
-}) {
+}: StreamErrorAnalysisParams): AsyncGenerator<string> {
   log.debug(`streamErrorAnalysis  cmd="${command}"  exit=${exitCode}  file=${filepath}  project=${projectId || 'none'}  cwd=${cwd || 'unknown'}`);
 
   // Sanitize all user-controlled inputs before sending to external API
@@ -224,7 +245,7 @@ async function* streamErrorAnalysis({
   const safeCommand = scrubSecrets(command || '');
 
   // Fetch LIVE directory listing from container — crucial for suggesting correct names
-  let directoryListing = { files: [], dirs: [] };
+  let directoryListing: DirectoryListing = { files: [], dirs: [] };
   if (containerId && cwd) {
     directoryListing = await getContainerDirectoryListing(containerId, cwd);
     log.debug(`Directory listing in ${cwd}: dirs=[${directoryListing.dirs.join(', ')}] files=[${directoryListing.files.slice(0, 5).join(', ')}...]`);
@@ -232,14 +253,14 @@ async function* streamErrorAnalysis({
     // Persist to langmem immediately — so future requests benefit even if this one is cancelled
     if (projectId && (directoryListing.dirs.length > 0 || directoryListing.files.length > 0)) {
       langmem.updateDirectorySnapshot(projectId, cwd, directoryListing)
-        .catch((e) => log.warn(`Failed to persist directory snapshot: ${e.message}`));
+        .catch((e: unknown) => log.warn(`Failed to persist directory snapshot: ${errorMessage(e)}`));
     }
   }
 
   // Fetch project context from MongoDB and langmem
-  let projectMetadata = null;
+  let projectMetadata: ProjectMetadataSummary | null = null;
   let projectContext = '';
-  let projectRoot = null;
+  let projectRoot: string | null = null;
 
   if (projectId) {
     try {
@@ -257,7 +278,7 @@ async function* streamErrorAnalysis({
       const langmemContext = await langmem.buildContextForPrompt(projectId, cwd);
 
       // Build combined context
-      const contextParts = [];
+      const contextParts: string[] = [];
 
       // CRITICAL: Include current directory contents for accurate command suggestions
       if (cwd) {
@@ -288,11 +309,11 @@ async function* streamErrorAnalysis({
 
       projectContext = contextParts.join('\n');
     } catch (err) {
-      log.warn(`Failed to build project context: ${err.message}`);
+      log.warn(`Failed to build project context: ${errorMessage(err)}`);
     }
   } else if (directoryListing.dirs.length > 0 || directoryListing.files.length > 0) {
     // Even without projectId, include directory listing if we have it
-    const contextParts = [];
+    const contextParts: string[] = [];
     if (cwd) {
       contextParts.push(`Current working directory: ${cwd}`);
     }
@@ -315,7 +336,8 @@ async function* streamErrorAnalysis({
     language: language || 'unknown',
     projectType,
     projectContext,
-    projectRoot,
+    // null -> undefined: the prompt builder only truthiness-checks it.
+    projectRoot: projectRoot ?? undefined,
   });
 
   let fullResponse = '';
@@ -349,18 +371,16 @@ async function* streamErrorAnalysis({
       // Update project structure if we have metadata
       if (projectMetadata) {
         await langmem.updateProjectStructure(projectId, {
-          rootPath: projectMetadata.rootPath,
-          entryPoint: projectMetadata.entryPoint,
-          packageManager: projectMetadata.packageManager,
+          rootPath: projectMetadata.rootPath ?? undefined,
+          entryPoint: projectMetadata.entryPoint ?? undefined,
+          packageManager: projectMetadata.packageManager ?? undefined,
           mainFiles: await getProjectFiles(projectId),
         });
       }
     } catch (err) {
-      log.warn(`Failed to record error context: ${err.message}`);
+      log.warn(`Failed to record error context: ${errorMessage(err)}`);
     }
   }
 
   log.debug(`streamErrorAnalysis done  chars=${totalChars}`);
 }
-
-module.exports = { streamErrorAnalysis, parseResponse };
