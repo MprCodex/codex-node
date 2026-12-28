@@ -101,7 +101,13 @@ feature still needs a local Docker daemon and the `codex-*` images built above.
 ```bash
 cd /home/adi/Documents/code/CodeX/backend
 npm install
-npm run dev        # nodemon, auto-reload;  use `npm start` for a plain run
+npm run dev        # tsx watch (TypeScript, auto-reload)
+
+# or run the compiled build:
+npm run build      # tsc -> dist/
+npm start          # node dist/server.js
 ```
 
-Reads config from `.env`. Server port comes from `PORT` (currently `2000`).
+Requires Node.js 20+. Reads config from `.env` (see `.env.example` for every
+variable). Server port comes from `PORT` (currently `2000`). Outside production
+the Swagger UI is served at `http://localhost:<PORT>/docs`.

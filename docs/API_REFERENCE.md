@@ -13,10 +13,15 @@ Complete API documentation for the CodeX collaborative coding platform.
 5. [Project APIs](#project-apis)
 6. [File APIs](#file-apis)
 7. [Container APIs](#container-apis)
-8. [WebSocket Events](#websocket-events)
-9. [Error Codes](#error-codes)
-10. [Rate Limiting](#rate-limiting)
-11. [SDKs & Examples](#sdks--examples)
+8. [WebRTC APIs](#webrtc-apis)
+9. [WebSocket Events](#websocket-events)
+10. [Error Codes](#error-codes)
+11. [Rate Limiting](#rate-limiting)
+12. [SDKs & Examples](#sdks--examples)
+
+> **Interactive docs:** the server (TypeScript + Fastify) generates an OpenAPI document from
+> its route schemas and serves Swagger UI at `/docs` when `ENABLE_API_DOCS` is on (the
+> default outside production).
 
 ---
 
@@ -1227,6 +1232,47 @@ curl http://localhost:3000/api/containers/abc123def456/stats \
   }
 }
 ```
+
+---
+
+## WebRTC APIs
+
+### Get ICE Servers
+
+Returns the STUN/TURN servers the client should pass to `RTCPeerConnection` for the
+in-project call. Requires authentication.
+
+```http
+GET /api/rtc/ice-servers
+```
+
+**Example Request:**
+
+```bash
+curl http://localhost:3000/api/rtc/ice-servers \
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIs..."
+```
+
+**Success Response (200 OK):**
+
+```json
+{
+  "iceServers": [
+    { "urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
+    {
+      "urls": ["turn:turn.example.com:3478"],
+      "username": "1735689600:USER_ID",
+      "credential": "base64-hmac-sha1"
+    }
+  ],
+  "ttl": 3600
+}
+```
+
+- The STUN entry is always present (`STUN_URLS`, or public defaults when unset).
+- The TURN entry is only present when `TURN_URLS` is configured together with either
+  `TURN_SECRET` (coturn `use-auth-secret`: time-limited credentials valid for `ttl`
+  seconds, `TURN_CREDENTIAL_TTL_SECONDS`) or static `TURN_USERNAME` + `TURN_CREDENTIAL`.
 
 ---
 

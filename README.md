@@ -7,7 +7,7 @@
 A distributed backend that lets teams write, run, and preview real code **together** —
 each project isolated in its own on-demand Docker container, synchronized live over WebSockets.
 
-`Node.js` · `Express` · `Socket.io` · `MongoDB` · `Redis` · `Docker Engine API` · `JWT` · `Groq LLM`
+`Node.js` · `TypeScript` · `Fastify` · `Socket.io` · `MongoDB` · `Redis` · `Docker Engine API` · `JWT` · `Groq LLM`
 
 </div>
 
@@ -50,7 +50,7 @@ system a self-contained demonstration of container orchestration from first prin
         │  REST (auth, CRUD)        │  WebSocket (edits, terminal, presence)
         ▼                           ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  Express API  +  Socket.io server        (JWT-authenticated) │
+│  Fastify API  +  Socket.io server        (JWT-authenticated) │
 │  auth · teams · projects · files · containers · AI           │
 ├─────────────────────────────────────────────────────────────┤
 │  Service layer                                               │
@@ -87,18 +87,19 @@ This backend was deliberately built to cover the full stack of a modern distribu
 | **Caching & distributed state** | Redis (via the Upstash REST client) for caching, locks, and rate-limit counters — runs against a local Upstash-compatible proxy in dev, a managed instance in prod, with zero code change. |
 | **Background workers** | Resource monitor and idle-checker jobs decoupled from the request path. |
 | **AI integration** | Groq-powered code completion, an "error detective," inline explanation, and a lightweight long-term memory module — cleanly isolated under `src/ai-modules`. |
-| **Ops & DX** | Multi-stage Docker build, `tini` init + health checks, a single-command Compose stack (Mongo + Redis + SRH proxy + image builder + API), and a custom async-safe, module-tagged logger. |
+| **Ops & DX** | Strict TypeScript end to end, OpenAPI/Swagger UI generated from the route schemas (`/docs`), multi-stage Docker build, `tini` init + health checks, a single-command Compose stack (Mongo + Redis + SRH proxy + image builder + API), and a module-tagged structured (pino) logger. |
 
 ---
 
 ## Tech Stack
 
-- **Runtime / API:** Node.js 18+, Express, Socket.io
+- **Runtime / API:** Node.js 20+, TypeScript (strict), Fastify 5, Socket.io
 - **Data:** MongoDB (native driver, indexed collections + TTL), Redis via `@upstash/redis`
 - **Execution:** Docker Engine, 15+ pre-built language images (Python, Node, Next.js, React, Go, Java, C/C++, C#, Kotlin, PHP, Ruby, Django, Angular, HTML/CSS …)
-- **Auth & security:** jsonwebtoken, bcryptjs, Helmet, express-validator
+- **Auth & security:** jsonwebtoken, bcryptjs, `@fastify/helmet`, `@fastify/rate-limit`, TypeBox request schemas
 - **AI:** Groq SDK (Llama 3.x models)
 - **Infra:** Docker Compose, multi-stage Dockerfile
+- **Tooling:** `tsc` build, `tsx` watch mode, Vitest, ESLint (typescript-eslint)
 
 ## Getting Started
 
@@ -115,11 +116,13 @@ curl http://localhost:2000/health # -> {"status":"ok"}
 
 ```
 backend/src/
-├── server.js            # entry point — Express + Socket.io bootstrap
-├── config/              # database, redis, container configuration
-├── middleware/          # auth, teamAuth, rate limiting, error handling
-├── models/              # MongoDB collections + index definitions
-├── routes/              # REST: auth · teams · projects · files · containers
+├── server.ts            # entry point — process lifecycle (listen, jobs, graceful shutdown)
+├── app.ts               # buildApp() factory — Fastify plugins, routes, Socket.io
+├── config/              # env (typed), database, redis, container configuration
+├── plugins/             # auth hooks (authenticate, team/project access), error handler
+├── types/               # shared types: Mongo documents, socket events, Fastify augmentation
+├── models/              # typed MongoDB collections + index definitions
+├── routes/              # REST: auth · teams · projects · files · containers · rtc
 ├── services/            # ContainerService · OnDemand · File · Terminal
 ├── sockets/             # WebSocket handlers: collaboration, locks, terminal,
 │                        #   file CRUD, sessions, voice chat, container events
@@ -132,6 +135,51 @@ backend/docker/images/   # Dockerfiles for 15+ project runtimes
 
 > API reference: the full endpoint catalog lives in [ARCHITECTURE.md](ARCHITECTURE.md) and the
 > importable [CodeX-API-Collection.json](CodeX-API-Collection.json) (Postman/Hoppscotch).
+> When running outside production (or with `ENABLE_API_DOCS=true`) an interactive
+> Swagger UI generated from the route schemas is served at `/docs`.
+
+## Scripts
+
+| Command | What it does |
+|---|---|
+| `npm run dev` | `tsx watch src/server.ts` — run from source with auto-reload |
+| `npm run build` | `tsc` — compile `src/` to `dist/` |
+| `npm start` | `node dist/server.js` — run the compiled build |
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm test` | Vitest |
+| `npm run lint` | ESLint |
+
+Environment variables are documented in [.env.example](.env.example).
+
+## TypeScript + Fastify migration
+
+The backend was originally written in JavaScript on Express and has been ported 1:1 to
+**strict TypeScript on Fastify 5** — same HTTP paths, response shapes, socket events and
+security checks, with the framework layer rebuilt around types:
+
+- **App factory** — `src/app.ts` exports `buildApp()`, which assembles the Fastify instance
+  (plugins, routes, Socket.io) without listening. `src/server.ts` owns the process lifecycle
+  (DB connect, `listen`, background jobs, graceful shutdown); tests build the app and use
+  `app.inject()` instead of opening a port.
+- **Auth as `onRequest` hooks** — the Express middleware became Fastify hooks in
+  `src/plugins/auth.ts` (`authenticate`, `requireAdmin`, `verifyTeamMember`, `verifyTeamAdmin`,
+  `verifyProjectAccess`). They run before the body is parsed and populate a typed `request.user`.
+- **TypeBox schemas** — each route declares its params/query/body once as a TypeBox schema.
+  Fastify validates the request against it, TypeScript infers the handler's types from it, and
+  `@fastify/swagger` turns it into the OpenAPI document behind `/docs`.
+- **Central error handling** — handlers are plain `async` functions; thrown `AppError`
+  subclasses are rendered by `src/plugins/errorHandler.ts` as the same `{ error, code, details }`
+  JSON as before. Rate limiting is `@fastify/rate-limit`, configured per route.
+- **Typed sockets** — the Socket.io server is typed with the client/server event maps in
+  `src/types/socket.ts`, and the authenticated user lives on a typed `socket.data`.
+- **Typed Mongo collections** — `Models.users()`, `Models.projects()`, … return
+  `Collection<Doc>` using the document interfaces in `src/types/models.ts`.
+- **Structured logs** — the logger keeps its module-tagged API but is backed by pino
+  (`LOG_LEVEL`; pretty-printed in development, JSON in production).
+
+New alongside the port: `GET /api/rtc/ice-servers` returns the STUN/TURN configuration for
+WebRTC calls (`STUN_URLS`, `TURN_URLS`, `TURN_SECRET` or `TURN_USERNAME` + `TURN_CREDENTIAL`),
+so TURN credentials are never baked into the web bundle.
 
 ---
 

@@ -16,7 +16,7 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
              │                                                 │
 ┌────────────▼────────────────────────────────────────────────▼────┐
 │                      API Gateway Layer                            │
-│           (Express.js + Socket.io Server)                         │
+│           (Fastify + Socket.io Server, TypeScript)                │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐          │
 │  │ Auth Routes  │  │ Team Routes  │  │ File Routes  │          │
 │  └──────────────┘  └──────────────┘  └──────────────┘          │
@@ -106,11 +106,11 @@ The Collaborative Coding Platform is a real-time, multi-user development environ
   - File tree navigation
 
 ### 2. API Gateway Layer
-- **Technology**: Express.js + Socket.io
+- **Technology**: Fastify 5 + Socket.io (TypeScript)
 - **Components**:
   - **REST API Endpoints**: Handle CRUD operations
   - **WebSocket Server**: Manage real-time connections
-  - **Middleware**: Authentication, authorization, validation
+  - **Hooks / plugins**: Authentication and authorization (`onRequest` hooks in `src/plugins/auth.ts`), schema validation (TypeBox), central error handler
 - **Responsibilities**:
   - Request routing
   - Authentication/authorization
@@ -395,7 +395,7 @@ The system supports two container management modes, configurable via `ENABLE_CON
 5. Client includes token in:
    - HTTP: Authorization header
    - WebSocket: auth object in handshake
-6. Server middleware verifies token
+6. Server verifies token (Fastify `onRequest` hook / Socket.io handshake middleware)
 7. Attach user info to request/socket
 ```
 
@@ -412,7 +412,8 @@ The system supports two container management modes, configurable via `ENABLE_CON
 - Path traversal prevention
 - CORS configuration
 - Helmet security headers
-- Input validation with express-validator
+- Input validation with TypeBox route schemas (Fastify/Ajv)
+- Rate limiting with `@fastify/rate-limit`
 - MongoDB injection prevention (parameterized queries)
 - Docker container isolation
 
@@ -523,26 +524,68 @@ The system supports two container management modes, configurable via `ENABLE_CON
 4. Restart containers
 5. Verify data integrity
 
+## TypeScript + Fastify Migration
+
+The backend was ported 1:1 from JavaScript/Express to strict TypeScript on Fastify 5. HTTP
+paths, response shapes, socket events and security checks are unchanged; the structure
+around them is now:
+
+```
+src/
+├── server.ts        # process lifecycle: connect DB, listen, start jobs, graceful shutdown
+├── app.ts           # buildApp() — Fastify instance + plugins + routes + Socket.io (no listen)
+├── config/env.ts    # typed access to core environment variables (loads dotenv)
+├── plugins/         # auth.ts (auth/authorization hooks), errorHandler.ts
+├── types/           # models.ts (Mongo documents), socket.ts (event maps), fastify.d.ts
+├── routes/          # one FastifyPluginAsyncTypebox per resource (auth, teams, projects, files, containers, rtc)
+├── models/ services/ sockets/ jobs/ utils/ ai-modules/
+```
+
+- **App factory**: `buildApp()` in `app.ts` builds the whole application without opening a
+  port, so tests exercise it with `app.inject()`. `server.ts` is the only place that listens,
+  starts the background jobs and handles shutdown signals.
+- **`onRequest` auth hooks**: what used to be Express middleware (`middleware/auth.js`,
+  `middleware/teamAuth.js`) is now a set of hooks in `plugins/auth.ts` — `authenticate`,
+  `requireAdmin`, `verifyTeamMember`, `verifyTeamAdmin`, `verifyProjectAccess` — attached per
+  plugin or per route. They set the typed `request.user` / `request.team` / `request.project`.
+- **TypeBox schemas → validation + OpenAPI**: every route declares params/query/body as TypeBox
+  schemas. Fastify validates requests against them, handler types are inferred from them, and
+  `@fastify/swagger` generates the OpenAPI document served by Swagger UI at `/docs`
+  (`ENABLE_API_DOCS`, on by default outside production).
+- **Central error handler**: handlers are plain async functions; thrown `AppError` subclasses
+  are rendered by `plugins/errorHandler.ts` as `{ error, code, details }`. Rate limits use
+  `@fastify/rate-limit` via per-route `config.rateLimit`.
+- **Typed `socket.data`**: the Socket.io server is parameterised with the event maps in
+  `types/socket.ts`; per-connection state (authenticated user, joined project) lives on
+  `socket.data` with a declared shape.
+- **Typed Mongo collections**: `Models.users()`, `Models.teams()`, … return `Collection<Doc>`
+  typed by the interfaces in `types/models.ts`.
+- **Structured logging**: pino behind the existing module-tagged logger API (`LOG_LEVEL`).
+- **WebRTC ICE endpoint**: `GET /api/rtc/ice-servers` (authenticated) returns STUN/TURN servers
+  for peer connections, configured by `STUN_URLS`, `TURN_URLS` and either `TURN_SECRET`
+  (coturn `use-auth-secret`, time-limited credentials) or `TURN_USERNAME` + `TURN_CREDENTIAL`.
+
 ## Technology Stack Summary
 
 | Layer | Technology | Purpose |
 |-------|-----------|---------|
 | Frontend | React/Vue | UI |
 | Editor | Monaco | Code editing |
-| Backend | Node.js + Express | API server |
+| Backend | Node.js + TypeScript + Fastify 5 | API server |
 | Real-time | Socket.io | WebSocket |
 | Database | MongoDB | Data persistence |
 | Containers | Docker | Code execution |
 | Auth | JWT | Authentication |
-| Validation | express-validator | Input validation |
-| Security | Helmet, bcrypt | Security headers, password hashing |
-| Logging | Custom async-safe logger | Non-blocking, module-tagged logs |
+| Validation | TypeBox schemas (Fastify/Ajv) | Input validation + OpenAPI (`/docs`) |
+| Security | @fastify/helmet, @fastify/rate-limit, bcrypt | Security headers, rate limiting, password hashing |
+| Logging | pino (module-tagged wrapper) | Structured, non-blocking logs |
+| Tooling | tsc, tsx, Vitest, ESLint | Build, dev watch mode, tests, lint |
 
 ## Development Environment Setup
 
 ```bash
 # Prerequisites
-- Node.js 18+
+- Node.js 20+
 - MongoDB 6+
 - Docker Engine
 - 4GB+ RAM
@@ -554,7 +597,8 @@ The system supports two container management modes, configurable via `ENABLE_CON
 3. Configure .env
 4. Create /projects directory
 5. Start MongoDB
-6. npm run dev
+6. npm run dev          # tsx watch src/server.ts
+   # production: npm run build && npm start   (tsc -> dist/, node dist/server.js)
 ```
 
 ## API Response Format

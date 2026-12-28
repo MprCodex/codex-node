@@ -324,6 +324,24 @@
     },
     {
       "v": 1,
+      "name": "WebRTC",
+      "requests": [
+        {
+          "v": "1",
+          "endpoint": "<<base_url>>/api/rtc/ice-servers",
+          "name": "Get ICE Servers",
+          "method": "GET",
+          "headers": [
+            {
+              "key": "Authorization",
+              "value": "Bearer <<token>>"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "v": 1,
       "name": "Health Check",
       "requests": [
         {

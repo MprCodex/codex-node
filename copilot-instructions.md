@@ -1,6 +1,17 @@
 # The Ultimate Node.js Backend Best Practices Guide
 ## 100 Battle-Tested Principles for Production-Grade Systems
 
+> **This repository's stack (read first):** TypeScript (strict) on **Fastify 5**, not Express.
+> Source lives in `src/**/*.ts` and compiles to `dist/` (`npm run build`; `npm run dev` uses
+> `tsx watch`; tests run on **Vitest**). `src/app.ts` is the app factory (`buildApp()`),
+> `src/server.ts` owns the process lifecycle, `src/config/env.ts` is the typed env,
+> `src/plugins/` holds the auth hooks and the error handler (there is no `middleware/`
+> directory), and `src/types/` holds shared types. Routes are `FastifyPluginAsyncTypebox`
+> plugins with TypeBox schemas; auth runs as `onRequest` hooks; async handlers simply throw
+> `AppError` subclasses (no `asyncHandler`, no `express-async-errors`); rate limiting is
+> `@fastify/rate-limit` via route `config.rateLimit`. The generic examples below that use
+> Express/CommonJS/Jest illustrate principles only — write new code in this stack's idioms.
+
 ---
 
 ## I. ARCHITECTURE & DESIGN PATTERNS

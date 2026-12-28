@@ -158,28 +158,33 @@ app.get('/api/file', async (req, res) => {
 - File operations don't freeze the server
 - Database queries run in parallel
 
-### Express.js - The Router
+### Fastify - The Router
 
-Express is like a receptionist that directs visitors to the right department:
+Fastify is like a receptionist that directs visitors to the right department:
 
-```javascript
-const express = require('express');
-const app = express();
+```typescript
+// src/app.ts (simplified)
+const app = Fastify();
 
 // "Go to Auth department"
-app.use('/api/auth', authRoutes);
+await app.register(authRoutes, { prefix: '/api/auth' });
 
-// "Go to Projects department"  
-app.use('/api/projects', projectRoutes);
+// "Go to Projects department"
+await app.register(projectRoutes, { prefix: '/api/projects' });
 
 // "Go to Files department"
-app.use('/api/files', fileRoutes);
+await app.register(fileRoutes, { prefix: '/api/files' });
 
 // "Go to Teams department"
-app.use('/api/teams', teamRoutes);
+await app.register(teamRoutes, { prefix: '/api/teams' });
 ```
 
-Each route handler knows exactly what to do with specific requests.
+Each route handler knows exactly what to do with specific requests. Every route also
+declares a schema (TypeBox) for its input, so Fastify rejects malformed requests before
+the handler runs, and the same schemas generate the Swagger UI served at `/docs`.
+
+> **Note:** the backend is written in TypeScript (`src/**/*.ts`, compiled to `dist/`).
+> Code samples in this guide are simplified for explanation and may omit type annotations.
 
 ---
 
@@ -278,7 +283,7 @@ User creates project
 ### Container Configuration
 
 ```javascript
-// src/config/containerConfig.js
+// src/config/containerConfig.ts
 
 const containerConfig = {
   // Pool sizes for each framework
@@ -565,7 +570,7 @@ Redis: { project123: ['userA', 'userB', 'userC', 'userD'] }
 ### Redis in CodeX
 
 ```javascript
-// src/config/redis.js
+// src/config/redis.ts
 
 const Redis = require('ioredis');
 
@@ -684,7 +689,7 @@ MongoDB stores everything together:
 ### MongoDB Collections in CodeX
 
 ```javascript
-// src/models/index.js
+// src/models/index.ts
 
 class Models {
   // User accounts
@@ -823,7 +828,7 @@ Indexes make queries fast. Without indexes, MongoDB scans every document:
 CodeX creates these indexes:
 
 ```javascript
-// src/models/index.js
+// src/models/index.ts
 
 static async initializeIndexes() {
   // Projects: Quick lookup by team
@@ -892,7 +897,7 @@ User A's Browser                                    User B's Browser
 ### Connection Flow
 
 ```javascript
-// src/sockets/index.js
+// src/sockets/index.ts
 
 function initializeSocketHandlers(io) {
   // 1. Authentication middleware
@@ -1143,7 +1148,7 @@ If we naively do `/projects/proj-123/../../../etc/passwd`, we read the system's 
 **The Protection**:
 
 ```javascript
-// src/routes/file.routes.js
+// src/routes/file.routes.ts
 
 function validateFilePath(projectId, filepath) {
   // Normalize and clean
@@ -1272,7 +1277,7 @@ const isValid = await bcrypt.compare(inputPassword, storedHash);
 ### Input Validation
 
 ```javascript
-// src/routes/auth.routes.js
+// src/routes/auth.routes.ts
 
 router.post('/register', [
   // Email must be valid format
@@ -1821,7 +1826,7 @@ app.get('/health/ready', async (req, res) => {
 When the server needs to restart, finish existing work first:
 
 ```javascript
-// src/server.js
+// src/server.ts
 
 process.on('SIGTERM', async () => {
   log.info('SIGTERM received, starting graceful shutdown');

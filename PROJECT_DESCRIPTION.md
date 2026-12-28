@@ -36,7 +36,7 @@ CodeX addresses all of these by giving each project its own sandboxed Docker con
                                  │
 ┌────────────────────────────────▼────────────────────────────────────────┐
 │                            API Gateway                                   │
-│                      Express.js + Socket.io                             │
+│                       Fastify + Socket.io                               │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌──────────────┐   │
 │  │ Auth        │  │ Teams       │  │ Files       │  │ Containers   │   │
 │  │ Routes      │  │ Routes      │  │ Routes      │  │ Routes       │   │
@@ -91,13 +91,13 @@ CodeX addresses all of these by giving each project its own sandboxed Docker con
 
 | Component | Technology | Purpose |
 |-----------|------------|---------|
-| Runtime | Node.js 18+ | Non-blocking I/O for concurrent WebSocket connections |
-| Framework | Express.js | REST API routing and middleware |
+| Runtime | Node.js 20+ (TypeScript, strict) | Non-blocking I/O for concurrent WebSocket connections |
+| Framework | Fastify 5 | REST API routing, hooks, schema validation (TypeBox) + OpenAPI |
 | Real-Time | Socket.io | Bidirectional WebSocket communication |
 | Database | MongoDB | Document storage for users, teams, projects, sessions |
 | Containers | Docker Engine | Isolated execution environments per project |
 | Auth | JWT (jsonwebtoken) | Stateless authentication |
-| Security | Helmet, bcryptjs | HTTP hardening, password hashing |
+| Security | @fastify/helmet, @fastify/rate-limit, bcryptjs | HTTP hardening, password hashing |
 
 ### Key Engineering Decisions
 
@@ -208,9 +208,11 @@ Architecture supports multi-server deployment:
 ```
 backend/
 ├── src/
-│   ├── server.js              # Application entry point
-│   ├── config/                # Database, Redis, container configuration
-│   ├── middleware/            # Auth, error handling, team authorization
+│   ├── server.ts              # Application entry point (process lifecycle)
+│   ├── app.ts                 # buildApp() factory: Fastify plugins, routes, Socket.io
+│   ├── config/                # Typed env, database, Redis, container configuration
+│   ├── plugins/               # Auth / team authorization hooks, error handling
+│   ├── types/                 # Shared TypeScript types (documents, socket events)
 │   ├── models/                # MongoDB schemas (User, Team, Project, File)
 │   ├── routes/                # REST API endpoints
 │   ├── services/              # Business logic (container, file, terminal)
