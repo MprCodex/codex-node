@@ -1,7 +1,7 @@
 /**
  * On-Demand Container Service
  * Creates containers only when projects need them, with persistent mapping
- * 
+ *
  * Key behaviors:
  * 1. No pre-created containers - containers created on demand
  * 2. Container-to-project mapping stored in MongoDB
@@ -9,25 +9,69 @@
  * 4. Containers paused when idle, resumed when needed
  */
 
-const path = require('path');
-const fs = require('fs').promises;
-const { v4: uuidv4 } = require('uuid');
-const DockerUtils = require('../utils/docker');
-const containerConfig = require('../config/containerConfig');
-const portManager = require('../utils/portManager');
-const { Models } = require('../models');
-const { resolveProjectsBasePath } = require('../utils/projectPath');
-const { containerLogger: log } = require('../utils/logger');
+import path from 'node:path';
+import { promises as fs } from 'node:fs';
+import type { Filter, WithId } from 'mongodb';
+import DockerUtils from '../utils/docker';
+import containerConfig from '../config/containerConfig';
+import portManager from '../utils/portManager';
+import { Models } from '../models';
+import { resolveProjectsBasePath } from '../utils/projectPath';
+import { containerLogger as log } from '../utils/logger';
+import { errorMessage } from '../utils/errors';
+import type { ContainerMappingDoc, ProjectDoc } from '../types/models';
 
-class OnDemandContainerService {
-  constructor() {
-    this.isInitialized = false;
-  }
+/** `error.message || ''` as the JS read it: structural, so non-Error throwables with a message still match. */
+const thrownMessage = (error: unknown): string =>
+  typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string'
+    ? error.message
+    : '';
+
+/**
+ * What the service needs to know about a container: either a stored
+ * containerMappings document or one reconstructed from `project.container`.
+ */
+export interface ContainerRef {
+  containerId: string;
+  containerName?: string | null;
+  type: string;
+  projectId: string | null;
+  teamId: string | null;
+  hostPort?: number | null;
+  internalPorts?: Array<number | null | undefined>;
+  status?: string;
+  assignedAt?: Date | null;
+  lastActivity?: Date;
+}
+
+/** Container details handed to routes/sockets. */
+export interface ContainerDetails {
+  containerId: string;
+  containerName?: string | null;
+  type: string;
+  /** Absent on a freshly created container (createNewContainer). */
+  projectId?: string | null;
+  teamId?: string | null;
+  hostPort?: number | null;
+  internalPort?: number | null;
+  status: string;
+  assignedAt?: Date | null;
+  lastActivity?: Date;
+}
+
+export interface ContainerExecResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+export class OnDemandContainerService {
+  isInitialized = false;
 
   /**
    * Initialize - just ensure images are available (no running containers)
    */
-  async initialize() {
+  async initialize(): Promise<void> {
     if (this.isInitialized) return;
 
     log.info('Initializing on-demand container service...');
@@ -48,7 +92,7 @@ class OnDemandContainerService {
         try {
           await DockerUtils.ensureImageExists(imageName);
           log.info(`Image ready: ${imageName}`);
-        } catch (error) {
+        } catch {
           log.warn(`Image ${imageName} not found. Build it using: docker/images/build.sh`);
         }
       }
@@ -56,7 +100,7 @@ class OnDemandContainerService {
       this.isInitialized = true;
       log.success('On-demand container service initialized (no containers running)');
     } catch (error) {
-      log.error(`Initialization failed: ${error.message}`);
+      log.error(`Initialization failed: ${errorMessage(error)}`);
       throw error;
     }
   }
@@ -66,16 +110,13 @@ class OnDemandContainerService {
    * - If project has existing container mapping, reuse it
    * - If container is paused/stopped, resume it
    * - If no container, create a new one
-   * 
-   * @param {string} projectId - Project ID
-   * @param {string} projectType - Project type (python, nodejs, nextjs, etc.)
-   * @param {string} teamId - Team ID
-   * @returns {Promise<Object>} Container details
+   *
+   * @param projectType - Project type (python, nodejs, nextjs, etc.)
    */
-  async getOrCreateContainer(projectId, projectType, teamId) {
+  async getOrCreateContainer(projectId: string, projectType: string, teamId: string): Promise<ContainerDetails> {
     // Check for existing container mapping in containerMappings collection
     const existingMapping = await Models.containerMappings().findOne({ projectId });
-    
+
     if (existingMapping) {
       log.debug(`Found existing container for project ${projectId}: ${existingMapping.containerId}`);
       return this.ensureContainerRunning(existingMapping, projectId, teamId);
@@ -85,9 +126,9 @@ class OnDemandContainerService {
     const project = await Models.projects().findOne({ projectId });
     if (project?.container?.containerId) {
       log.debug(`Found container info in project document: ${project.container.containerId}`);
-      
+
       // Reconstruct mapping from project data and try to use existing container
-      const reconstructedMapping = {
+      const reconstructedMapping: ContainerRef = {
         containerId: project.container.containerId,
         containerName: project.container.containerName,
         type: containerConfig.getContainerType(projectType),
@@ -95,9 +136,9 @@ class OnDemandContainerService {
         teamId,
         hostPort: project.container.hostPort,
         internalPorts: [project.container.internalPort],
-        status: project.container.status || 'unknown'
+        status: project.container.status || 'unknown',
       };
-      
+
       return this.ensureContainerRunning(reconstructedMapping, projectId, teamId);
     }
 
@@ -108,17 +149,18 @@ class OnDemandContainerService {
 
   /**
    * Ensure an existing container is running
-   * @param {Object} mapping - Container mapping from DB
-   * @param {string} projectId - Project ID
-   * @param {string} teamId - Team ID
-   * @returns {Promise<Object>} Container details
+   * @param mapping - Container mapping from DB
    */
-  async ensureContainerRunning(mapping, projectId, teamId) {
+  async ensureContainerRunning(
+    mapping: ContainerRef,
+    projectId: string,
+    teamId: string | null,
+  ): Promise<ContainerDetails> {
     const { containerId } = mapping;
-    
+
     try {
-      const status = await DockerUtils.getContainerStatus(containerId);
-      
+      const status: string | null = await DockerUtils.getContainerStatus(containerId);
+
       if (!status) {
         // Container no longer exists - recreate it
         log.warn(`Container ${containerId} no longer exists, recreating...`);
@@ -128,11 +170,7 @@ class OnDemandContainerService {
 
       if (status === 'running') {
         // Already running - just update activity
-        try {
-          await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
-        } catch (policyError) {
-          log.warn(`Could not restore restart policy for ${containerId}: ${policyError.message}`);
-        }
+        await this.restoreRestartPolicy(containerId);
         await this.updateActivity(containerId);
         return this.formatContainerDetails(mapping, 'running');
       }
@@ -140,11 +178,7 @@ class OnDemandContainerService {
       if (status === 'paused') {
         // Unpause the container
         log.info(`Resuming paused container ${containerId} for project ${projectId}`);
-        try {
-          await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
-        } catch (policyError) {
-          log.warn(`Could not restore restart policy for ${containerId}: ${policyError.message}`);
-        }
+        await this.restoreRestartPolicy(containerId);
         await DockerUtils.unpauseContainer(containerId);
         await this.updateContainerStatus(containerId, 'active');
         return this.formatContainerDetails(mapping, 'running');
@@ -153,11 +187,7 @@ class OnDemandContainerService {
       if (status === 'exited' || status === 'stopped' || status === 'created') {
         // Start the stopped container
         log.info(`Starting stopped container ${containerId} for project ${projectId}`);
-        try {
-          await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
-        } catch (policyError) {
-          log.warn(`Could not restore restart policy for ${containerId}: ${policyError.message}`);
-        }
+        await this.restoreRestartPolicy(containerId);
         await DockerUtils.startContainer(containerId);
         await this.updateContainerStatus(containerId, 'active');
         return this.formatContainerDetails(mapping, 'running');
@@ -165,47 +195,41 @@ class OnDemandContainerService {
 
       // Unknown status - try to start anyway
       log.warn(`Container ${containerId} has unknown status: ${status}, attempting start`);
-      try {
-        await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
-      } catch (policyError) {
-        log.warn(`Could not restore restart policy for ${containerId}: ${policyError.message}`);
-      }
+      await this.restoreRestartPolicy(containerId);
       await DockerUtils.startContainer(containerId);
       await this.updateContainerStatus(containerId, 'active');
       return this.formatContainerDetails(mapping, 'running');
-
     } catch (error) {
-      log.error(`Error ensuring container running: ${error.message}`);
-      
       // Handle specific error cases
-      const errorMsg = error.message || '';
-      
+      const errorMsg = thrownMessage(error);
+      log.error(`Error ensuring container running: ${errorMsg}`);
+
       // Port conflict - the old container's port is in use by another process
       if (errorMsg.includes('port is already allocated') || errorMsg.includes('address already in use')) {
         log.warn(`Port conflict for container ${containerId}, removing and recreating with new port`);
-        
+
         // Force remove the old container (it's stopped anyway and port is stuck)
         try {
           await DockerUtils.removeContainer(containerId, true); // force remove
         } catch (removeErr) {
-          log.warn(`Could not remove old container: ${removeErr.message}`);
+          log.warn(`Could not remove old container: ${errorMessage(removeErr)}`);
         }
-        
+
         // Clean up mapping and recreate
         await Models.containerMappings().deleteOne({ projectId });
         return this.createNewContainer(projectId, mapping.type, teamId);
       }
-      
+
       // Container exists but corrupted - need to remove before recreating
       if (errorMsg.includes('Conflict') || errorMsg.includes('already in use')) {
         log.warn(`Container conflict, attempting to remove old container ${containerId}`);
         try {
           await DockerUtils.removeContainer(containerId, true);
         } catch (removeErr) {
-          log.warn(`Could not remove conflicting container: ${removeErr.message}`);
+          log.warn(`Could not remove conflicting container: ${errorMessage(removeErr)}`);
         }
       }
-      
+
       // Clean up mapping and create new container
       await Models.containerMappings().deleteOne({ projectId });
       return this.createNewContainer(projectId, mapping.type, teamId);
@@ -214,22 +238,17 @@ class OnDemandContainerService {
 
   /**
    * Create a new container for a project
-   * @param {string} projectId - Project ID
-   * @param {string} projectType - Project type
-   * @param {string} teamId - Team ID
-   * @returns {Promise<Object>} Container details
    */
-  async createNewContainer(projectId, projectType, teamId) {
+  async createNewContainer(projectId: string, projectType: string, teamId: string | null): Promise<ContainerDetails> {
     const containerType = containerConfig.getContainerType(projectType);
     const imageName = containerConfig.getImage(containerType);
-    const config = containerConfig.getConfig(containerType);
-    
+
     // Fetch project to get its name
     const project = await Models.projects().findOne({ projectId });
     if (!project) {
       throw new Error(`Project ${projectId} not found`);
     }
-    
+
     // Sanitize project name for Docker (only alphanumeric, dash, underscore, period)
     const sanitizedName = project.name
       .toLowerCase()
@@ -237,30 +256,34 @@ class OnDemandContainerService {
       .replace(/-+/g, '-')
       .replace(/^[-._]+|[-._]+$/g, '') // Remove leading/trailing special chars
       .substring(0, 50); // Docker name limit is 63 chars, leave room for suffix
-    
+
     // Generate container name using project name + projectId shard to avoid conflicts
     const idShard = projectId.replace(/[^a-z0-9]/gi, '').substring(0, 6) || 'proj';
     const containerName = `codex-${sanitizedName}-${idShard}-${containerType}`;
-    
+
     // Check if a container with this name already exists in Docker (orphaned from DB)
     // This can happen if DB mapping was deleted but Docker container still exists
     try {
-      const existingContainerId = await DockerUtils.getContainerIdByName(containerName);
+      const existingContainerId: string | null = await DockerUtils.getContainerIdByName(containerName);
       if (existingContainerId) {
         log.warn(`Found orphaned container ${existingContainerId} with name ${containerName}, removing...`);
         await DockerUtils.removeContainer(existingContainerId, true); // force remove
       }
     } catch (checkErr) {
       // Ignore errors - container may not exist
-      log.debug(`No existing container with name ${containerName}: ${checkErr.message}`);
+      log.debug(`No existing container with name ${containerName}: ${errorMessage(checkErr)}`);
     }
-    
-    // Allocate a port
-    const hostPort = await portManager.allocatePort();
 
-    let createdContainerId = null;
+    // Allocate a port
+    const hostPort: number = await portManager.allocatePort();
+
+    let createdContainerId: string | null = null;
     try {
-      // Get project path
+      // Get project path. A mapping without a team (teamId null) fails here,
+      // exactly where path.join used to reject the non-string argument.
+      if (teamId === null) {
+        throw new TypeError('The "path" argument must be of type string. Received null');
+      }
       const projectPath = this.getProjectPath(projectId, teamId);
       await fs.mkdir(projectPath, { recursive: true });
 
@@ -275,7 +298,7 @@ class OnDemandContainerService {
       await DockerUtils.warmupContainer(container.containerId, containerType);
 
       // Store mapping in database
-      const mapping = {
+      const mapping: ContainerMappingDoc = {
         containerId: container.containerId,
         containerName: container.containerName,
         type: containerType,
@@ -286,7 +309,7 @@ class OnDemandContainerService {
         internalPorts: container.internalPorts,
         createdAt: new Date(),
         assignedAt: new Date(),
-        lastActivity: new Date()
+        lastActivity: new Date(),
       };
 
       await Models.containerMappings().insertOne(mapping);
@@ -305,10 +328,10 @@ class OnDemandContainerService {
               lastUsed: new Date(),
               hostPort: container.hostPort,
               internalPort: container.internalPorts[0],
-              error: null
-            }
-          }
-        }
+              error: null,
+            },
+          },
+        },
       );
 
       log.success(`Container ${container.containerId} created for project ${projectId} on port ${hostPort}`);
@@ -319,9 +342,8 @@ class OnDemandContainerService {
         type: containerType,
         hostPort: container.hostPort,
         internalPort: container.internalPorts[0],
-        status: 'running'
+        status: 'running',
       };
-
     } catch (error) {
       // Release port on failure
       portManager.releasePort(hostPort);
@@ -332,11 +354,11 @@ class OnDemandContainerService {
           await DockerUtils.removeContainer(createdContainerId, true);
           log.info(`Cleaned up orphaned container ${createdContainerId} after setup failure`);
         } catch (cleanupErr) {
-          log.error(`Failed to clean up orphaned container ${createdContainerId}: ${cleanupErr.message}`);
+          log.error(`Failed to clean up orphaned container ${createdContainerId}: ${errorMessage(cleanupErr)}`);
         }
       }
 
-      const message = error?.message || 'Failed to create container';
+      const message = thrownMessage(error) || 'Failed to create container';
       log.error(`Failed to create container: ${message}`);
 
       // Surface a clear message for name conflicts
@@ -350,21 +372,20 @@ class OnDemandContainerService {
 
   /**
    * Stop/pause a project's container
-   * @param {string} projectId - Project ID
-   * @param {boolean} pause - If true, pause instead of stop (false = hard stop for shutdown)
+   * @param pause - If true, pause instead of stop (false = hard stop for shutdown)
    */
-  async stopContainer(projectId, pause = true) {
+  async stopContainer(projectId: string, pause = true): Promise<void> {
     log.info(`stopContainer called for project ${projectId}, pause=${pause}`);
     const mapping = await Models.containerMappings().findOne({ projectId });
-    
+
     if (!mapping) {
       log.warn(`No container found for project ${projectId}`);
       return;
     }
 
-    const status = await DockerUtils.getContainerStatus(mapping.containerId);
+    const status: string | null = await DockerUtils.getContainerStatus(mapping.containerId);
     log.info(`Container ${mapping.containerId} status: ${status}`);
-    
+
     // Stop if running or in any active state
     if (status && status !== 'exited' && status !== 'dead' && status !== 'created') {
       // Only sync files if pausing (not during hard shutdown)
@@ -375,7 +396,7 @@ class OnDemandContainerService {
             const projectPath = this.getProjectPath(projectId, project.teamId);
             await DockerUtils.syncContainerToHost(mapping.containerId, projectPath);
           } catch (syncErr) {
-            log.warn(`Sync before stop failed: ${syncErr.message}`);
+            log.warn(`Sync before stop failed: ${errorMessage(syncErr)}`);
           }
         }
       }
@@ -391,7 +412,7 @@ class OnDemandContainerService {
           try {
             await DockerUtils.setRestartPolicy(mapping.containerId, 'no');
           } catch (policyError) {
-            log.warn(`Could not disable restart policy for ${mapping.containerId}: ${policyError.message}`);
+            log.warn(`Could not disable restart policy for ${mapping.containerId}: ${errorMessage(policyError)}`);
           }
         }
 
@@ -405,22 +426,24 @@ class OnDemandContainerService {
   }
 
   /**
-   * Remove a container and its mapping
-   * @param {string} projectId - Project ID
+   * Remove a container and its mapping.
+   * `projectId` is null only for a mapping that was never assigned (see
+   * cleanupStaleContainers).
    */
-  async removeContainer(projectId) {
+  async removeContainer(projectId: string | null): Promise<void> {
     const mapping = await Models.containerMappings().findOne({ projectId });
+    const projectFilter = { projectId } as Filter<ProjectDoc>;
 
     if (!mapping) {
       // Fallback: check the project document for a container reference (orphaned container case)
-      const project = await Models.projects().findOne({ projectId });
+      const project = await Models.projects().findOne(projectFilter);
       if (project?.container?.containerId) {
         log.warn(`No mapping found for project ${projectId}, attempting removal via project document`);
         try {
           await DockerUtils.removeContainer(project.container.containerId, true);
           log.info(`Removed orphaned container ${project.container.containerId} for project ${projectId}`);
         } catch (err) {
-          log.error(`Failed to remove orphaned container for project ${projectId}: ${err.message}`);
+          log.error(`Failed to remove orphaned container for project ${projectId}: ${errorMessage(err)}`);
         }
       } else {
         log.debug(`No container mapping or reference for project ${projectId}`);
@@ -431,64 +454,57 @@ class OnDemandContainerService {
     try {
       // Remove the container
       await DockerUtils.removeContainer(mapping.containerId, true);
-      
+
       // Release the port
       if (mapping.hostPort) {
         portManager.releasePort(mapping.hostPort);
       }
-      
+
       // Remove mapping
       await Models.containerMappings().deleteOne({ projectId });
-      
+
       // Update project
-      await Models.projects().updateOne(
-        { projectId },
-        {
-          $set: {
-            'container.containerId': null,
-            'container.status': 'removed'
-          }
-        }
-      );
+      await Models.projects().updateOne(projectFilter, {
+        $set: {
+          'container.containerId': null,
+          'container.status': 'removed',
+        },
+      });
 
       log.info(`Container ${mapping.containerId} removed for project ${projectId}`);
     } catch (error) {
-      log.error(`Error removing container: ${error.message}`);
+      log.error(`Error removing container: ${errorMessage(error)}`);
       // Still remove the mapping even if container removal fails
       await Models.containerMappings().deleteOne({ projectId });
     }
   }
 
   /**
-   * Get container details for a project
-   * @param {string} projectId - Project ID
-   * @returns {Promise<Object|null>} Container details or null
+   * Get container details for a project (null when it has no container)
    */
-  async getProjectContainer(projectId) {
+  async getProjectContainer(projectId: string): Promise<ContainerDetails | null> {
     const mapping = await Models.containerMappings().findOne({ projectId });
-    
+
     if (!mapping) {
       return null;
     }
 
-    const status = await DockerUtils.getContainerStatus(mapping.containerId);
+    const status: string | null = await DockerUtils.getContainerStatus(mapping.containerId);
     return this.formatContainerDetails(mapping, status || 'unknown');
   }
 
   /**
    * Execute command in project's container
-   * @param {string} projectId - Project ID
-   * @param {string} command - Command to execute
    */
-  async execInContainer(projectId, command) {
+  async execInContainer(projectId: string, command: string): Promise<ContainerExecResult> {
     const mapping = await Models.containerMappings().findOne({ projectId });
-    
+
     if (!mapping) {
       throw new Error(`No container found for project ${projectId}`);
     }
 
     // Ensure container is running
-    const status = await DockerUtils.getContainerStatus(mapping.containerId);
+    const status: string | null = await DockerUtils.getContainerStatus(mapping.containerId);
     if (status !== 'running') {
       await this.ensureContainerRunning(mapping, projectId, mapping.teamId);
     }
@@ -499,12 +515,11 @@ class OnDemandContainerService {
 
   /**
    * Sync files from container to host
-   * @param {string} projectId - Project ID
    */
-  async syncToHost(projectId) {
+  async syncToHost(projectId: string): Promise<void> {
     const mapping = await Models.containerMappings().findOne({ projectId });
     const project = await Models.projects().findOne({ projectId });
-    
+
     if (!mapping || !project) {
       throw new Error(`No container or project found for ${projectId}`);
     }
@@ -516,12 +531,11 @@ class OnDemandContainerService {
 
   /**
    * Sync files from host to container
-   * @param {string} projectId - Project ID
    */
-  async syncToContainer(projectId) {
+  async syncToContainer(projectId: string): Promise<void> {
     const mapping = await Models.containerMappings().findOne({ projectId });
     const project = await Models.projects().findOne({ projectId });
-    
+
     if (!mapping || !project) {
       throw new Error(`No container or project found for ${projectId}`);
     }
@@ -535,42 +549,39 @@ class OnDemandContainerService {
   // Helper Methods
   // ============================================
 
-  getProjectPath(projectId, teamId) {
+  getProjectPath(projectId: string, teamId: string): string {
     // AUDIT-036 — single resolver call shared with the rest of the codebase.
     return path.join(resolveProjectsBasePath(), teamId, projectId);
   }
 
-  async updateContainerStatus(containerId, status) {
+  async updateContainerStatus(containerId: string, status: string): Promise<void> {
     await Models.containerMappings().updateOne(
       { containerId },
-      { 
-        $set: { 
+      {
+        $set: {
           status,
-          lastActivity: new Date()
-        }
-      }
+          lastActivity: new Date(),
+        },
+      },
     );
 
     // Also update project document
     await Models.projects().updateOne(
       { 'container.containerId': containerId },
-      { 
-        $set: { 
+      {
+        $set: {
           'container.status': status === 'active' ? 'running' : status,
-          'container.lastUsed': new Date()
-        }
-      }
+          'container.lastUsed': new Date(),
+        },
+      },
     );
   }
 
-  async updateActivity(containerId) {
-    await Models.containerMappings().updateOne(
-      { containerId },
-      { $set: { lastActivity: new Date() } }
-    );
+  async updateActivity(containerId: string): Promise<void> {
+    await Models.containerMappings().updateOne({ containerId }, { $set: { lastActivity: new Date() } });
   }
 
-  formatContainerDetails(mapping, status) {
+  formatContainerDetails(mapping: ContainerRef, status: string): ContainerDetails {
     return {
       containerId: mapping.containerId,
       containerName: mapping.containerName,
@@ -581,27 +592,28 @@ class OnDemandContainerService {
       internalPort: mapping.internalPorts?.[0],
       status,
       assignedAt: mapping.assignedAt,
-      lastActivity: mapping.lastActivity
+      lastActivity: mapping.lastActivity,
     };
   }
 
   /**
    * Get all containers (for admin/monitoring)
    */
-  async getAllContainers() {
+  async getAllContainers(): Promise<WithId<ContainerMappingDoc>[]> {
     return Models.containerMappings().find({}).toArray();
   }
 
   /**
    * Cleanup stale containers (containers without valid projects)
+   * @returns number of containers removed
    */
-  async cleanupStaleContainers() {
+  async cleanupStaleContainers(): Promise<number> {
     const mappings = await Models.containerMappings().find({}).toArray();
     let cleaned = 0;
 
     for (const mapping of mappings) {
-      const project = await Models.projects().findOne({ projectId: mapping.projectId });
-      
+      const project = await Models.projects().findOne({ projectId: mapping.projectId } as Filter<ProjectDoc>);
+
       if (!project) {
         log.info(`Cleaning up stale container ${mapping.containerId} (no project)`);
         await this.removeContainer(mapping.projectId);
@@ -611,7 +623,17 @@ class OnDemandContainerService {
 
     return cleaned;
   }
+
+  /** A resumed container must come back after a daemon restart; failure is non-fatal. */
+  private async restoreRestartPolicy(containerId: string): Promise<void> {
+    try {
+      await DockerUtils.setRestartPolicy(containerId, 'unless-stopped');
+    } catch (policyError) {
+      log.warn(`Could not restore restart policy for ${containerId}: ${errorMessage(policyError)}`);
+    }
+  }
 }
 
 // Export singleton
-module.exports = new OnDemandContainerService();
+const onDemandContainerService = new OnDemandContainerService();
+export default onDemandContainerService;

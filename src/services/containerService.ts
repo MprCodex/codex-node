@@ -1,47 +1,41 @@
 /**
  * Container Service
  * Handles container assignment to projects and lifecycle management
- * 
+ *
  * Supports two modes:
  * 1. Pool mode (ENABLE_CONTAINER_POOL=true): Pre-warmed container pool
  * 2. On-demand mode (ENABLE_CONTAINER_POOL=false): Create containers on demand
  */
 
-const path = require('path');
-const DockerUtils = require('../utils/docker');
-const containerConfig = require('../config/containerConfig');
-const { Models } = require('../models');
-const { resolveProjectsBasePath } = require('../utils/projectPath');
+import path from 'node:path';
+import type { WithId } from 'mongodb';
+import DockerUtils from '../utils/docker';
+import containerConfig from '../config/containerConfig';
+import { Models } from '../models';
+import { resolveProjectsBasePath } from '../utils/projectPath';
+import type { ContainerMappingDoc } from '../types/models';
+// The JS version lazy-required this "to avoid a circular dependency"; there is
+// none (the on-demand service never imports this module), so it is a plain import.
+import onDemandContainerService from './onDemandContainerService';
+import type { ContainerDetails, ContainerExecResult } from './onDemandContainerService';
 
-// Lazy-load on-demand service to avoid circular dependency
-let _onDemandService = null;
-const getOnDemandService = () => {
-  if (!_onDemandService) {
-    _onDemandService = require('./onDemandContainerService');
-  }
-  return _onDemandService;
-};
+const getOnDemandService = () => onDemandContainerService;
 
-class ContainerService {
+export class ContainerService {
   /**
    * Assign a container to a project
    * Uses pool mode or on-demand mode based on configuration
-   * @param {string} projectId - Project ID
-   * @param {string} projectType - Project type (python|nextjs|nodejs|flask|etc.)
-   * @param {string} teamId - Team ID
-   * @returns {Promise<Object>} Container details
+   * @param projectType - Project type (python|nextjs|nodejs|flask|etc.)
    */
-  async assignContainer(projectId, projectType, teamId) {
+  async assignContainer(projectId: string, projectType: string, teamId: string): Promise<ContainerDetails> {
     return getOnDemandService().getOrCreateContainer(projectId, projectType, teamId);
   }
 
   /**
    * Release container from a project (return to pool or destroy)
-   * @param {string} projectId - Project ID
-   * @param {boolean} keepContainer - Whether to return container to pool
-   * @returns {Promise<void>}
+   * @param keepContainer - Whether to return container to pool
    */
-  async releaseContainer(projectId, keepContainer = true) {
+  async releaseContainer(projectId: string, keepContainer = true): Promise<void> {
     if (keepContainer) {
       return getOnDemandService().stopContainer(projectId, true);
     }
@@ -50,63 +44,63 @@ class ContainerService {
 
   /**
    * Get container for an active session
-   * @param {string} projectId - Project ID
-   * @returns {Promise<Object|null>} Container details
    */
-  async getProjectContainer(projectId) {
+  async getProjectContainer(projectId: string): Promise<ContainerDetails | null> {
     return getOnDemandService().getProjectContainer(projectId);
   }
 
   /**
    * Start a project's container
-   * @param {string} projectId - Project ID
-   * @returns {Promise<Object>} Container details
    */
-  async startContainer(projectId) {
+  async startContainer(projectId: string): Promise<ContainerDetails> {
     const project = await Models.projects().findOne({ projectId });
     if (!project) {
       throw new Error(`No project found for ${projectId}`);
     }
 
-    const projectType = containerConfig.getContainerType(project.type || project.framework);
+    // `framework` is the pre-`type` field name on legacy project documents.
+    const rawType = project.type || project.framework;
+    if (!rawType) {
+      // 1:1 with the JS: getContainerType(undefined) threw, so a typeless project never got a container.
+      throw new TypeError("Cannot read properties of undefined (reading 'toLowerCase')");
+    }
+    const projectType = containerConfig.getContainerType(rawType);
     return getOnDemandService().getOrCreateContainer(projectId, projectType, project.teamId);
   }
 
   /**
    * Stop/pause a project's container
-   * @param {string} projectId - Project ID
-   * @param {boolean} pause - Pause instead of stop
-   * @returns {Promise<void>}
+   * @param pause - Pause instead of stop
    */
-  async stopContainer(projectId, pause = true) {
+  async stopContainer(projectId: string, pause = true): Promise<void> {
     return getOnDemandService().stopContainer(projectId, pause);
   }
 
   /**
    * Execute a command in a project's container
-   * @param {string} projectId - Project ID
-   * @param {string} command - Command to execute
-   * @returns {Promise<Object>} Execution result
    */
-  async execInContainer(projectId, command) {
+  async execInContainer(projectId: string, command: string): Promise<ContainerExecResult> {
     return getOnDemandService().execInContainer(projectId, command);
   }
 
   /**
-   * Get container details
-   * @param {string} containerId - Container ID
-   * @returns {Promise<Object>} Container details
+   * Get container details (null when the container has no mapping)
    */
-  async getContainerDetails(containerId) {
+  async getContainerDetails(containerId: string) {
     const mapping = await Models.containerMappings().findOne({ containerId });
-    
+
     if (!mapping) {
       return null;
     }
 
-    const status = await DockerUtils.getContainerStatus(containerId);
+    const status: string | null = await DockerUtils.getContainerStatus(containerId);
     const health = await DockerUtils.checkContainerHealth(containerId);
     const ports = await DockerUtils.getContainerPorts(containerId);
+
+    if (!mapping.internalPorts) {
+      // 1:1 with the JS: `mapping.internalPorts[0]` threw on a mapping without internalPorts.
+      throw new TypeError("Cannot read properties of undefined (reading '0')");
+    }
 
     return {
       containerId: mapping.containerId,
@@ -122,91 +116,77 @@ class ContainerService {
       isResponsive: health.isResponsive,
       metrics: health.metrics,
       assignedAt: mapping.assignedAt,
-      lastActivity: mapping.lastActivity
+      lastActivity: mapping.lastActivity,
     };
   }
 
   /**
    * Update container status in mapping
-   * @param {string} containerId - Container ID
-   * @param {string} status - New status
    */
-  async updateContainerStatus(containerId, status) {
+  async updateContainerStatus(containerId: string, status: string): Promise<void> {
     await Models.containerMappings().updateOne(
       { containerId },
-      { 
-        $set: { 
+      {
+        $set: {
           status,
-          lastActivity: new Date()
-        }
-      }
+          lastActivity: new Date(),
+        },
+      },
     );
   }
 
   /**
    * Update project container status
-   * @param {string} projectId - Project ID
-   * @param {string} status - New status
    */
-  async updateProjectContainerStatus(projectId, status) {
+  async updateProjectContainerStatus(projectId: string, status: string): Promise<void> {
     await Models.projects().updateOne(
       { projectId },
-      { 
-        $set: { 
+      {
+        $set: {
           'container.status': status,
-          'container.lastUsed': new Date()
-        }
-      }
+          'container.lastUsed': new Date(),
+        },
+      },
     );
   }
 
   /**
    * Get project directory path
-   * @param {string} projectId - Project ID
-   * @param {string} teamId - Team ID
-   * @returns {string} Project path
    */
-  getProjectPath(projectId, teamId) {
+  getProjectPath(projectId: string, teamId: string): string {
     // AUDIT-036 — use the shared resolver instead of recomputing.
     return path.join(resolveProjectsBasePath(), teamId, projectId);
   }
 
   /**
    * Get all active containers
-   * @returns {Promise<Array>} Active containers
    */
-  async getActiveContainers() {
+  async getActiveContainers(): Promise<WithId<ContainerMappingDoc>[]> {
     return Models.containerMappings().find({ status: 'active' }).toArray();
   }
 
   /**
    * Get containers by team
-   * @param {string} teamId - Team ID
-   * @returns {Promise<Array>} Team containers
    */
-  async getTeamContainers(teamId) {
+  async getTeamContainers(teamId: string): Promise<WithId<ContainerMappingDoc>[]> {
     return Models.containerMappings().find({ teamId }).toArray();
   }
 
   /**
    * Sync all project files from container to host
-   * @param {string} projectId - Project ID
-   * @returns {Promise<void>}
    */
-  async syncProjectFiles(projectId) {
+  async syncProjectFiles(projectId: string): Promise<void> {
     return getOnDemandService().syncToHost(projectId);
   }
 
   /**
    * Copy files from host to container
-   * @param {string} projectId - Project ID
-   * @returns {Promise<void>}
    */
-  async pushProjectFiles(projectId) {
+  async pushProjectFiles(projectId: string): Promise<void> {
     return getOnDemandService().syncToContainer(projectId);
   }
 }
 
 // Export singleton instance
 const containerService = new ContainerService();
-module.exports = containerService;
+export default containerService;
