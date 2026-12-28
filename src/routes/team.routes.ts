@@ -6,6 +6,7 @@ import { Models } from '../models';
 import { authenticate, verifyTeamAdmin, verifyTeamMember } from '../plugins/auth';
 import { errorMessage } from '../utils/errors';
 import { createLogger } from '../utils/logger';
+import type { AppServer } from '../types/socket';
 import type { TeamDoc, TeamMember } from '../types/models';
 
 const log = createLogger('TeamAPI');
@@ -67,6 +68,23 @@ export async function hydrateTeamMembers<T extends TeamDoc>(
       };
     }),
   };
+}
+
+const UpdateRoleBody = Type.Object({
+  role: Type.Union([Type.Literal('member'), Type.Literal('admin')]),
+});
+
+/**
+ * Disconnect a user's live sockets that are inside one of this team's projects.
+ * Membership is only checked at join-project, so without this a removed member
+ * would keep receiving the room's edits, chat and call signaling until they left.
+ */
+function evictFromTeamRooms(io: AppServer, teamId: string, userId: string): void {
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.data.teamId === teamId && String(socket.data.userId) === String(userId)) {
+      socket.disconnect(true);
+    }
+  }
 }
 
 const teamRoutes: FastifyPluginAsyncTypebox = async (app) => {
@@ -237,6 +255,7 @@ const teamRoutes: FastifyPluginAsyncTypebox = async (app) => {
         }
 
         await Models.teams().updateOne({ teamId }, { $pull: { members: { userId } } });
+        evictFromTeamRooms(request.server.io, teamId, userId);
 
         return { message: 'Member removed successfully' };
       } catch (error) {
@@ -276,6 +295,75 @@ const teamRoutes: FastifyPluginAsyncTypebox = async (app) => {
       } catch (error) {
         log.error(`Update team error: ${errorMessage(error)}`);
         return reply.code(500).send({ error: 'Failed to update team' });
+      }
+    },
+  );
+
+  /** PATCH /api/teams/:teamId/members/:userId — change a member's role. */
+  app.patch(
+    '/:teamId/members/:userId',
+    {
+      onRequest: verifyTeamAdmin,
+      schema: { tags: ['teams'], summary: "Change a member's role", params: MemberParams, body: UpdateRoleBody },
+    },
+    async (request, reply) => {
+      try {
+        const { teamId, userId } = request.params;
+        const { role } = request.body;
+
+        // String(): same comparison as isTeamMember (old data may hold non-string userIds).
+        const member = request.team.members.find((m) => String(m.userId) === userId);
+        if (!member) return reply.code(404).send({ error: 'Member not found' });
+        if (member.role === 'owner') {
+          return reply.code(400).send({ error: "Cannot change the team owner's role" });
+        }
+
+        // Match on the stored value; request.team is a snapshot, so the member may be gone by now.
+        const { matchedCount } = await Models.teams().updateOne(
+          { teamId, 'members.userId': member.userId },
+          { $set: { 'members.$.role': role } },
+        );
+        if (matchedCount === 0) return reply.code(404).send({ error: 'Member not found' });
+
+        const updatedTeam = await Models.teams().findOne({ teamId });
+
+        return {
+          message: 'Member role updated',
+          team: updatedTeam && (await hydrateTeamMembers(updatedTeam)),
+        };
+      } catch (error) {
+        log.error(`Update member role error: ${errorMessage(error)}`);
+        return reply.code(500).send({ error: 'Failed to update member role' });
+      }
+    },
+  );
+
+  /** POST /api/teams/:teamId/leave — remove yourself from the team. */
+  app.post(
+    '/:teamId/leave',
+    { onRequest: verifyTeamMember, schema: { tags: ['teams'], summary: 'Leave a team', params: TeamParams } },
+    async (request, reply) => {
+      try {
+        const { userId } = request.user;
+
+        // String(): same comparison as isTeamMember (old data may hold non-string userIds).
+        const member = request.team.members.find((m) => String(m.userId) === userId);
+        if (!member) return reply.code(403).send({ error: 'Not a team member' });
+        if (member.role === 'owner') {
+          return reply.code(400).send({ error: 'Team owner cannot leave the team' });
+        }
+
+        // Pull by the stored value so a legacy non-string userId is matched too.
+        await Models.teams().updateOne(
+          { teamId: request.team.teamId },
+          { $pull: { members: { userId: member.userId } } },
+        );
+        evictFromTeamRooms(request.server.io, request.team.teamId, userId);
+
+        return { message: 'Left team' };
+      } catch (error) {
+        log.error(`Leave team error: ${errorMessage(error)}`);
+        return reply.code(500).send({ error: 'Failed to leave team' });
       }
     },
   );
