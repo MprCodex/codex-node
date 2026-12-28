@@ -1,19 +1,33 @@
-const { Models } = require('../models');
-const DockerUtils = require('../utils/docker');
-const containerService = require('../services/containerService');
-const { socketLogger: log } = require('../utils/logger');
-const { activeSessions, projectStreamProcesses } = require('./socketState');
+import { Models } from '../models';
+import DockerUtils from '../utils/docker';
+import containerService from '../services/containerService';
+import { socketLogger as log } from '../utils/logger';
+import { errorMessage } from '../utils/errors';
+import { isTeamMember } from '../plugins/auth';
+import type { AppServer, AppSocket } from '../types/socket';
+import { activeSessions, projectStreamProcesses, type ActiveSession } from './socketState';
+
+/** Untrusted client payload of `join-project`. */
+interface JoinProjectPayload {
+  teamId?: unknown;
+  projectId?: unknown;
+}
 
 const LAST_USER_STOP_DELAY_MS = Math.max(
   0,
   Number.parseInt(process.env.LAST_USER_CONTAINER_STOP_DELAY_MS || '0', 10) || 0
 );
 
-function getRoomSize(io, roomName) {
+function getRoomSize(io: AppServer, roomName: string): number {
   return io.sockets.adapter.rooms.get(roomName)?.size || 0;
 }
 
-async function stopContainerIfProjectEmpty(io, teamId, projectId, reason) {
+async function stopContainerIfProjectEmpty(
+  io: AppServer,
+  teamId: string,
+  projectId: string,
+  reason: string,
+): Promise<void> {
   const roomName = `${teamId}-${projectId}`;
   const roomSize = getRoomSize(io, roomName);
 
@@ -38,21 +52,26 @@ async function stopContainerIfProjectEmpty(io, teamId, projectId, reason) {
     await containerService.stopContainer(projectId, false);
     log.info(`Project ${projectId} container stopped (${reason})`);
   } catch (error) {
-    log.error(`Failed to stop container for ${projectId}: ${error.message}`);
+    log.error(`Failed to stop container for ${projectId}: ${errorMessage(error)}`);
   }
 }
 
-function scheduleStopIfProjectEmpty(io, teamId, projectId, reason) {
+function scheduleStopIfProjectEmpty(io: AppServer, teamId: string, projectId: string, reason: string): void {
   setTimeout(async () => {
     try {
       await stopContainerIfProjectEmpty(io, teamId, projectId, reason);
     } catch (error) {
-      log.error(`Delayed stop check failed for ${projectId}: ${error.message}`);
+      log.error(`Delayed stop check failed for ${projectId}: ${errorMessage(error)}`);
     }
   }, LAST_USER_STOP_DELAY_MS);
 }
 
-async function releaseSocketProjectState(io, socket, session, leaveReason) {
+async function releaseSocketProjectState(
+  io: AppServer,
+  socket: AppSocket,
+  session: ActiveSession,
+  leaveReason: string,
+): Promise<void> {
   const { teamId, projectId } = session;
   const roomName = `${teamId}-${projectId}`;
 
@@ -71,45 +90,52 @@ async function releaseSocketProjectState(io, socket, session, leaveReason) {
     for (const lock of userLocks) {
       socket.to(roomName).emit('file-closed', {
         filename: lock.filename,
-        userId: socket.userId
+        userId: socket.data.userId
       });
     }
-    log.debug(`Released ${userLocks.length} file locks for user ${socket.username}`);
+    log.debug(`Released ${userLocks.length} file locks for user ${socket.data.username}`);
   }
 
   await Models.sessions().deleteOne({ socketId: socket.id });
   activeSessions.delete(socket.id);
 
-  if (socket.currentRoom === roomName) {
+  if (socket.data.currentRoom === roomName) {
     socket.to(roomName).emit('user-left', {
-      userId: socket.userId,
-      username: socket.username,
+      userId: socket.data.userId,
+      username: socket.data.username,
       reason: leaveReason
     });
   }
 
   socket.leave(roomName);
-  if (socket.currentRoom === roomName) {
-    socket.currentRoom = null;
+  if (socket.data.currentRoom === roomName) {
+    socket.data.currentRoom = null;
+    // Don't leave ids of the released project behind (a failed join after a
+    // switch would otherwise keep pointing handlers at the old project).
+    socket.data.teamId = null;
+    socket.data.projectId = null;
   }
 
   scheduleStopIfProjectEmpty(io, teamId, projectId, leaveReason);
 
   // Stop terminal stream once room is empty
-  if (projectStreamProcesses.has(projectId) && getRoomSize(io, roomName) === 0) {
-    projectStreamProcesses.get(projectId).kill();
-    projectStreamProcesses.delete(projectId);
+  if (getRoomSize(io, roomName) === 0) {
+    const streamProcess = projectStreamProcesses.get(projectId);
+    if (streamProcess) {
+      streamProcess.kill();
+      projectStreamProcesses.delete(projectId);
+    }
   }
 }
 
 /**
  * Register session-related socket handlers
  */
-function registerSessionHandlers(io, socket) {
+export function registerSessionHandlers(io: AppServer, socket: AppSocket): void {
   /**
    * Join a team/project room
    */
-  socket.on('join-project', async (data) => {
+  socket.on('join-project', async (data: JoinProjectPayload) => {
     try {
       const { teamId, projectId } = data;
 
@@ -123,6 +149,12 @@ function registerSessionHandlers(io, socket) {
         await releaseSocketProjectState(io, socket, previousSession, 'switched-project');
       }
 
+      // Non-string ids can never name a real team/project; reject them with the
+      // same error instead of passing client-controlled objects into the queries.
+      if (typeof teamId !== 'string' || typeof projectId !== 'string') {
+        return socket.emit('error', { message: 'Invalid team or project' });
+      }
+
       // Verify access
       const team = await Models.teams().findOne({ teamId });
       const project = await Models.projects().findOne({ projectId });
@@ -131,51 +163,57 @@ function registerSessionHandlers(io, socket) {
         return socket.emit('error', { message: 'Invalid team or project' });
       }
 
-      const isMember = team.members.some(m => String(m.userId) === String(socket.userId));
-      if (!isMember) {
+      if (!isTeamMember(team, socket.data.userId)) {
         return socket.emit('error', { message: 'Not a team member' });
       }
 
       // Join room
       const roomName = `${teamId}-${projectId}`;
       socket.join(roomName);
-      socket.currentRoom = roomName;
-      socket.teamId = teamId;
-      socket.projectId = projectId;
+      socket.data.currentRoom = roomName;
+      socket.data.teamId = teamId;
+      socket.data.projectId = projectId;
 
       // Save session
       activeSessions.set(socket.id, {
-        userId: socket.userId,
+        userId: socket.data.userId,
         teamId,
         projectId,
         connectedAt: new Date()
       });
 
-      await Models.sessions().insertOne({
-        socketId: socket.id,
-        userId: socket.userId,
-        teamId,
-        projectId,
-        activeFiles: [],
-        connectedAt: new Date(),
-        lastActivity: new Date()
-      });
+      // Upsert: a repeated join-project on the same socket must not leave
+      // duplicate session rows (release only deletes one per socketId).
+      await Models.sessions().updateOne(
+        { socketId: socket.id },
+        {
+          $set: {
+            userId: socket.data.userId,
+            teamId,
+            projectId,
+            activeFiles: [],
+            connectedAt: new Date(),
+            lastActivity: new Date()
+          }
+        },
+        { upsert: true }
+      );
 
       // Clean up any stale locks from previous sessions for this user
       await Models.fileLocks().deleteMany({
         teamId,
         projectId,
-        lockedBy: socket.userId,
+        lockedBy: socket.data.userId,
         socketId: { $ne: socket.id }
       });
 
       // Ensure container is actually running after reconnect/restart
-      let dockerStatus = null;
+      let dockerStatus: string | null = null;
       if (project.container?.containerId) {
         try {
           dockerStatus = await DockerUtils.getContainerStatus(project.container.containerId);
         } catch (statusError) {
-          log.warn(`Could not check container status: ${statusError.message}`);
+          log.warn(`Could not check container status: ${errorMessage(statusError)}`);
         }
       }
 
@@ -195,10 +233,10 @@ function registerSessionHandlers(io, socket) {
             internalPort: containerDetails.internalPort
           });
         } catch (containerError) {
-          log.warn(`Could not start container: ${containerError.message}`);
+          log.warn(`Could not start container: ${errorMessage(containerError)}`);
           socket.emit('container-error', {
             projectId,
-            error: containerError.message
+            error: errorMessage(containerError)
           });
         }
       } else if (project.container?.status === 'running') {
@@ -218,8 +256,8 @@ function registerSessionHandlers(io, socket) {
 
       // Notify others
       socket.to(roomName).emit('user-joined', {
-        userId: socket.userId,
-        username: socket.username
+        userId: socket.data.userId,
+        username: socket.data.username
       });
 
       socket.emit('joined-project', {
@@ -229,9 +267,9 @@ function registerSessionHandlers(io, socket) {
         notes: project.notes || ''
       });
 
-      log.info(`${socket.username} joined project ${projectId}`);
+      log.info(`${socket.data.username} joined project ${projectId}`);
     } catch (error) {
-      log.error(`Join project error: ${error.message}`);
+      log.error(`Join project error: ${errorMessage(error)}`);
       socket.emit('error', { message: 'Failed to join project' });
     }
   });
@@ -247,14 +285,14 @@ function registerSessionHandlers(io, socket) {
       }
 
       await releaseSocketProjectState(io, socket, session, 'left-project');
-      socket.teamId = null;
-      socket.projectId = null;
+      socket.data.teamId = null;
+      socket.data.projectId = null;
 
       socket.emit('left-project', {
         message: 'Successfully left project'
       });
     } catch (error) {
-      log.error(`Leave project error: ${error.message}`);
+      log.error(`Leave project error: ${errorMessage(error)}`);
       socket.emit('error', { message: 'Failed to leave project' });
     }
   });
@@ -264,17 +302,15 @@ function registerSessionHandlers(io, socket) {
    */
   socket.on('disconnect', async () => {
     try {
-      log.info(`User disconnected: ${socket.username}`);
+      log.info(`User disconnected: ${socket.data.username}`);
 
       const session = activeSessions.get(socket.id);
-      
+
       if (session) {
         await releaseSocketProjectState(io, socket, session, 'disconnected');
       }
     } catch (error) {
-      log.error(`Disconnect handler error: ${error.message}`);
+      log.error(`Disconnect handler error: ${errorMessage(error)}`);
     }
   });
 }
-
-module.exports = { registerSessionHandlers };

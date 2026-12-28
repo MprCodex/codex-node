@@ -1,29 +1,40 @@
-const jwt = require('jsonwebtoken');
-const { Models } = require('../models');
+import { Models } from '../models';
+import { isTeamMember } from '../plugins/auth';
+import { verifyToken } from '../utils/jwt';
+import type { AppSocket } from '../types/socket';
+import type { ProjectDoc, TeamDoc } from '../types/models';
+
+export type SocketAuthMiddleware = (socket: AppSocket, next: (err?: Error) => void) => Promise<void>;
+
+export interface ProjectAuthorization {
+  project: ProjectDoc;
+  team: TeamDoc;
+}
 
 /**
  * Socket.io authentication middleware
  */
-function createAuthMiddleware() {
+export function createAuthMiddleware(): SocketAuthMiddleware {
   return async (socket, next) => {
     try {
-      const token = socket.handshake.auth.token;
+      const token: unknown = socket.handshake.auth.token;
 
       if (!token) {
         return next(new Error('Authentication error: No token provided'));
       }
 
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      // A non-string token makes jwt.verify throw -> "Invalid token" below, as before.
+      const decoded = verifyToken(token as string);
       const user = await Models.users().findOne({ userId: decoded.userId });
 
       if (!user) {
         return next(new Error('Authentication error: User not found'));
       }
 
-      socket.userId = user.userId;
-      socket.username = user.username;
+      socket.data.userId = user.userId;
+      socket.data.username = user.username;
       next();
-    } catch (error) {
+    } catch {
       next(new Error('Authentication error: Invalid token'));
     }
   };
@@ -36,12 +47,8 @@ function createAuthMiddleware() {
  *
  * Returns the project + team on success, or null when access is denied
  * (caller should respond with an error event and bail out).
- *
- * @param {import('socket.io').Socket} socket
- * @param {string} projectId
- * @returns {Promise<{project:object, team:object} | null>}
  */
-async function authorizeProject(socket, projectId) {
+export async function authorizeProject(socket: AppSocket, projectId: unknown): Promise<ProjectAuthorization | null> {
   if (!projectId || typeof projectId !== 'string') return null;
 
   const project = await Models.projects().findOne({ projectId });
@@ -50,11 +57,7 @@ async function authorizeProject(socket, projectId) {
   const team = await Models.teams().findOne({ teamId: project.teamId });
   if (!team) return null;
 
-  const userIdStr = String(socket.userId);
-  const isMember = team.members.some((m) => String(m.userId) === userIdStr);
-  if (!isMember) return null;
+  if (!isTeamMember(team, socket.data.userId)) return null;
 
   return { project, team };
 }
-
-module.exports = { createAuthMiddleware, authorizeProject };

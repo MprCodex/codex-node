@@ -1,20 +1,30 @@
-const path = require('path');
-const { Models } = require('../models');
-const DockerUtils = require('../utils/docker');
-const fileService = require('../services/fileService');
-const { socketLogger: log } = require('../utils/logger');
+import path from 'node:path';
+import type { ChildProcess } from 'node:child_process';
+import type { FSWatcher } from 'node:fs';
+import { Models } from '../models';
+import DockerUtils from '../utils/docker';
+import fileService from '../services/fileService';
+import { socketLogger as log } from '../utils/logger';
+import { errorMessage } from '../utils/errors';
+
+export interface ActiveSession {
+  userId: string;
+  teamId: string;
+  projectId: string;
+  connectedAt?: Date;
+}
 
 // Shared state maps
-const activeSessions = new Map(); // socketId -> { userId, teamId, projectId }
-const projectStreamProcesses = new Map(); // projectId -> child_process
-const fileWatchers = new Map(); // projectId -> FSWatcher
-const fileSaveTimers = new Map(); // key: `${projectId}:${filename}` -> timeout
-const DEFAULT_WORKDIR = '/workspace';
+export const activeSessions = new Map<string, ActiveSession>(); // socketId -> { userId, teamId, projectId }
+export const projectStreamProcesses = new Map<string, ChildProcess>(); // projectId -> child_process
+export const fileWatchers = new Map<string, FSWatcher>(); // projectId -> FSWatcher
+export const fileSaveTimers = new Map<string, NodeJS.Timeout>(); // key: `${projectId}:${filename}` -> timeout
+export const DEFAULT_WORKDIR = '/workspace';
 
 /**
  * Resolve the next working directory while keeping users inside /workspace
  */
-function resolveWorkingDir(currentDir, targetDir) {
+export function resolveWorkingDir(currentDir: string | null | undefined, targetDir: string | null | undefined): string {
   const base = DEFAULT_WORKDIR;
 
   // No target means reset to base, similar to shell "cd".
@@ -38,20 +48,25 @@ function resolveWorkingDir(currentDir, targetDir) {
 /**
  * Debounced file save function
  */
-function debouncedFileSave(projectId, teamId, userId, filename, content, delay = 500) {
+export function debouncedFileSave(
+  projectId: string,
+  teamId: string | null | undefined,
+  userId: string,
+  filename: string,
+  content: string,
+  delay = 500,
+): void {
   const key = `${projectId}:${filename}`;
-  
+
   // Clear existing timer
-  if (fileSaveTimers.has(key)) {
-    clearTimeout(fileSaveTimers.get(key));
-  }
-  
+  clearTimeout(fileSaveTimers.get(key));
+
   // Set new timer
   const timer = setTimeout(async () => {
     try {
       await fileService.writeFile(projectId, userId, filename, content);
       log.debug(`Auto-saved file: ${filename}`);
-      
+
       // Sync to container - container info is in project.container
       const project = await Models.projects().findOne({ projectId });
       if (project && project.container && project.container.containerId) {
@@ -59,27 +74,17 @@ function debouncedFileSave(projectId, teamId, userId, filename, content, delay =
           await DockerUtils.syncFileToContainer(project.container.containerId, projectId, teamId, filename);
           log.debug(`Synced file to container: ${filename}`);
         } catch (syncError) {
-          log.warn(`Failed to sync file to container: ${syncError.message}`);
+          log.warn(`Failed to sync file to container: ${errorMessage(syncError)}`);
         }
       } else {
         log.warn(`No container found for project ${projectId}`);
       }
     } catch (error) {
-      log.error(`Auto-save failed for ${filename}: ${error.message}`);
+      log.error(`Auto-save failed for ${filename}: ${errorMessage(error)}`);
     } finally {
       fileSaveTimers.delete(key);
     }
   }, delay);
-  
+
   fileSaveTimers.set(key, timer);
 }
-
-module.exports = {
-  activeSessions,
-  projectStreamProcesses,
-  fileWatchers,
-  fileSaveTimers,
-  DEFAULT_WORKDIR,
-  resolveWorkingDir,
-  debouncedFileSave
-};
