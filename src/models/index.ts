@@ -39,6 +39,12 @@ export const Models = {
       { key: { userId: 1 }, unique: true },
       { key: { email: 1 }, unique: true },
     ]);
+    // Best effort: a deployment that already holds duplicate usernames must still boot.
+    // ponytail: case-sensitive ('Alice' vs 'alice' coexist); add a collation if that matters.
+    await db
+      .collection('users')
+      .createIndex({ username: 1 }, { unique: true, partialFilterExpression: { username: { $type: 'string' } } })
+      .catch((error: unknown) => log.warn(`users.username unique index not created: ${String(error)}`));
 
     await db.collection('teams').createIndexes([
       { key: { teamId: 1 }, unique: true },
