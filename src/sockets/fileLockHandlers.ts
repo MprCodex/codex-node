@@ -1,12 +1,46 @@
-const { Models } = require('../models');
-const { socketLogger: log } = require('../utils/logger');
-const { debouncedFileSave, activeSessions } = require('./socketState');
+import { Models } from '../models';
+import { socketLogger as log } from '../utils/logger';
+import { errorMessage } from '../utils/errors';
+import type { AppServer, AppSocket } from '../types/socket';
+import { debouncedFileSave, activeSessions } from './socketState';
 
-async function ensureProjectContext(socket, payloadTeamId, payloadProjectId) {
-  const teamId = socket.teamId || payloadTeamId;
-  const projectId = socket.projectId || payloadProjectId;
+/** Client payloads are untrusted — every field is optional and unverified. */
+interface OpenFilePayload {
+  filename?: unknown;
+  teamId?: unknown;
+  projectId?: unknown;
+}
+
+interface CloseFilePayload {
+  filename?: unknown;
+}
+
+interface FileEditPayload {
+  filename?: unknown;
+  content?: unknown;
+  diff?: unknown;
+}
+
+interface ProjectContext {
+  teamId: string;
+  projectId: string;
+}
+
+async function ensureProjectContext(
+  socket: AppSocket,
+  payloadTeamId: unknown,
+  payloadProjectId: unknown,
+): Promise<ProjectContext | null> {
+  const teamId = socket.data.teamId || payloadTeamId;
+  const projectId = socket.data.projectId || payloadProjectId;
 
   if (!teamId || !projectId) {
+    return null;
+  }
+
+  // Non-string ids could never pass the `project.teamId !== teamId` check below;
+  // reject them before they reach a Mongo filter.
+  if (typeof teamId !== 'string' || typeof projectId !== 'string') {
     return null;
   }
 
@@ -17,43 +51,43 @@ async function ensureProjectContext(socket, payloadTeamId, payloadProjectId) {
     return null;
   }
 
-  const isMember = team.members.some((m) => String(m.userId) === String(socket.userId));
+  const isMember = team.members.some((m) => String(m.userId) === String(socket.data.userId));
   if (!isMember) {
     return null;
   }
 
   const roomName = `${teamId}-${projectId}`;
-  if (socket.currentRoom && socket.currentRoom !== roomName) {
-    socket.leave(socket.currentRoom);
+  if (socket.data.currentRoom && socket.data.currentRoom !== roomName) {
+    socket.leave(socket.data.currentRoom);
   }
 
   socket.join(roomName);
-  socket.currentRoom = roomName;
-  socket.teamId = teamId;
-  socket.projectId = projectId;
+  socket.data.currentRoom = roomName;
+  socket.data.teamId = teamId;
+  socket.data.projectId = projectId;
 
   activeSessions.set(socket.id, {
-    userId: socket.userId,
+    userId: socket.data.userId,
     teamId,
     projectId,
-    connectedAt: new Date()
+    connectedAt: new Date(),
   });
 
   await Models.sessions().updateOne(
     { socketId: socket.id },
     {
       $set: {
-        userId: socket.userId,
+        userId: socket.data.userId,
         teamId,
         projectId,
-        lastActivity: new Date()
+        lastActivity: new Date(),
       },
       $setOnInsert: {
         activeFiles: [],
-        connectedAt: new Date()
-      }
+        connectedAt: new Date(),
+      },
     },
-    { upsert: true }
+    { upsert: true },
   );
 
   return { teamId, projectId };
@@ -62,27 +96,27 @@ async function ensureProjectContext(socket, payloadTeamId, payloadProjectId) {
 /**
  * Register file lock related socket handlers
  */
-function registerFileLockHandlers(io, socket) {
+export function registerFileLockHandlers(io: AppServer, socket: AppSocket): void {
   /**
    * Open a file (acquire lock)
    */
-  socket.on('open-file', async (data) => {
+  socket.on('open-file', async (data: OpenFilePayload | null | undefined) => {
     try {
-      const { filename, teamId: payloadTeamId, projectId: payloadProjectId } = data;
+      const { filename, teamId: payloadTeamId, projectId: payloadProjectId } = data ?? {};
       const context = await ensureProjectContext(socket, payloadTeamId, payloadProjectId);
 
       if (!context) {
-        log.warn(`open-file: User ${socket.username} not in a project (teamId: ${socket.teamId || payloadTeamId}, projectId: ${socket.projectId || payloadProjectId})`);
+        log.warn(`open-file: User ${socket.data.username} not in a project (teamId: ${socket.data.teamId || payloadTeamId}, projectId: ${socket.data.projectId || payloadProjectId})`);
         return socket.emit('error', { message: 'Not in a project. Join the project and try again.' });
       }
 
       const { teamId, projectId } = context;
 
-      if (!filename) {
+      if (!filename || typeof filename !== 'string') {
         return socket.emit('error', { message: 'Filename is required' });
       }
 
-      log.debug(`open-file: ${socket.username} trying to open ${filename} in project ${projectId}`);
+      log.debug(`open-file: ${socket.data.username} trying to open ${filename} in project ${projectId}`);
 
       // Enforce single active lock per user per project. If this user left a lock
       // behind on another file (e.g. due to a fast file switch or missed close event),
@@ -91,8 +125,8 @@ function registerFileLockHandlers(io, socket) {
         .find({
           teamId,
           projectId,
-          lockedBy: socket.userId,
-          filename: { $ne: filename }
+          lockedBy: socket.data.userId,
+          filename: { $ne: filename },
         })
         .toArray();
 
@@ -100,28 +134,28 @@ function registerFileLockHandlers(io, socket) {
         await Models.fileLocks().deleteMany({
           teamId,
           projectId,
-          lockedBy: socket.userId,
-          filename: { $ne: filename }
+          lockedBy: socket.data.userId,
+          filename: { $ne: filename },
         });
 
         // Keep the session's activeFiles in sync
         await Models.sessions().updateOne(
           { socketId: socket.id },
-          { $pull: { activeFiles: { $in: staleUserLocks.map((l) => l.filename) } } }
+          { $pull: { activeFiles: { $in: staleUserLocks.map((l) => l.filename) } } },
         );
 
         // Broadcast unlocks so other users update their UIs
-        if (socket.currentRoom) {
+        if (socket.data.currentRoom) {
           for (const lock of staleUserLocks) {
-            io.to(socket.currentRoom).emit('file-closed', {
+            io.to(socket.data.currentRoom).emit('file-closed', {
               filename: lock.filename,
-              userId: socket.userId
+              userId: socket.data.userId,
             });
           }
         }
 
         log.debug(
-          `${socket.username} had ${staleUserLocks.length} stale lock(s) cleared before opening ${filename}`
+          `${socket.data.username} had ${staleUserLocks.length} stale lock(s) cleared before opening ${filename}`,
         );
       }
 
@@ -129,21 +163,21 @@ function registerFileLockHandlers(io, socket) {
       const existingLock = await Models.fileLocks().findOne({
         teamId,
         projectId,
-        filename
+        filename,
       });
 
       if (existingLock) {
         // If locked by current user, just update the timestamp
-        if (existingLock.lockedBy === socket.userId) {
+        if (existingLock.lockedBy === socket.data.userId) {
           await Models.fileLocks().updateOne(
             { teamId, projectId, filename },
-            { $set: { socketId: socket.id, timestamp: new Date() } }
+            { $set: { socketId: socket.id, timestamp: new Date() } },
           );
-          log.debug(`${socket.username} re-opened file: ${filename}`);
+          log.debug(`${socket.data.username} re-opened file: ${filename}`);
         } else {
           // Check if the lock holder's session is still active
           const lockHolderSession = await Models.sessions().findOne({
-            socketId: existingLock.socketId
+            socketId: existingLock.socketId,
           });
 
           if (!lockHolderSession) {
@@ -152,7 +186,7 @@ function registerFileLockHandlers(io, socket) {
             await Models.fileLocks().deleteOne({
               teamId,
               projectId,
-              filename
+              filename,
             });
 
             // Now create lock for the requesting user
@@ -160,20 +194,20 @@ function registerFileLockHandlers(io, socket) {
               teamId,
               projectId,
               filename,
-              lockedBy: socket.userId,
+              lockedBy: socket.data.userId,
               socketId: socket.id,
-              timestamp: new Date()
+              timestamp: new Date(),
             });
-            log.debug(`${socket.username} acquired lock on ${filename} (after stale lock cleanup)`);
+            log.debug(`${socket.data.username} acquired lock on ${filename} (after stale lock cleanup)`);
           } else {
             // Lock is valid - locked by another active user
             const lockOwner = await Models.users().findOne({ userId: existingLock.lockedBy });
-            log.debug(`${socket.username} blocked from ${filename} - locked by ${lockOwner?.username || existingLock.lockedBy}`);
+            log.debug(`${socket.data.username} blocked from ${filename} - locked by ${lockOwner?.username || existingLock.lockedBy}`);
             return socket.emit('file-locked', {
               filename,
               lockedBy: existingLock.lockedBy,
               lockedByUsername: lockOwner?.username || 'Unknown user',
-              message: `File is locked by ${lockOwner?.username || 'another user'}`
+              message: `File is locked by ${lockOwner?.username || 'another user'}`,
             });
           }
         }
@@ -183,11 +217,11 @@ function registerFileLockHandlers(io, socket) {
           teamId,
           projectId,
           filename,
-          lockedBy: socket.userId,
+          lockedBy: socket.data.userId,
           socketId: socket.id,
-          timestamp: new Date()
+          timestamp: new Date(),
         });
-        log.debug(`${socket.username} acquired lock on ${filename}`);
+        log.debug(`${socket.data.username} acquired lock on ${filename}`);
       }
 
       // Update session
@@ -195,20 +229,22 @@ function registerFileLockHandlers(io, socket) {
         { socketId: socket.id },
         {
           $addToSet: { activeFiles: filename },
-          $set: { lastActivity: new Date() }
-        }
+          $set: { lastActivity: new Date() },
+        },
       );
 
-      // Broadcast to team
-      io.to(socket.currentRoom).emit('file-opened', {
-        filename,
-        userId: socket.userId,
-        username: socket.username
-      });
+      // Broadcast to team (ensureProjectContext always sets currentRoom)
+      if (socket.data.currentRoom) {
+        io.to(socket.data.currentRoom).emit('file-opened', {
+          filename,
+          userId: socket.data.userId,
+          username: socket.data.username,
+        });
+      }
 
-      log.debug(`${socket.username} opened file: ${filename}`);
+      log.debug(`${socket.data.username} opened file: ${filename}`);
     } catch (error) {
-      log.error(`Open file error: ${error.message}`);
+      log.error(`Open file error: ${errorMessage(error)}`);
       socket.emit('error', { message: 'Failed to open file' });
     }
   });
@@ -216,54 +252,57 @@ function registerFileLockHandlers(io, socket) {
   /**
    * Close a file (release lock)
    */
-  socket.on('close-file', async (data) => {
+  socket.on('close-file', async (data: CloseFilePayload | null | undefined) => {
     try {
-      const { filename } = data;
-      const { teamId, projectId } = socket;
+      const { filename } = data ?? {};
+      const { teamId, projectId } = socket.data;
 
       if (!teamId || !projectId) {
-        log.warn(`close-file: User ${socket.username} not in a project (teamId: ${teamId}, projectId: ${projectId})`);
+        log.warn(`close-file: User ${socket.data.username} not in a project (teamId: ${teamId}, projectId: ${projectId})`);
         return socket.emit('error', { message: 'Not in a project' });
       }
 
-      if (!filename) {
+      if (!filename || typeof filename !== 'string') {
         return socket.emit('error', { message: 'Filename is required' });
       }
 
-      log.debug(`close-file: ${socket.username} closing ${filename} in project ${projectId}`);
+      log.debug(`close-file: ${socket.data.username} closing ${filename} in project ${projectId}`);
 
       // Remove lock and verify it was deleted
       const deleteResult = await Models.fileLocks().deleteOne({
         teamId,
         projectId,
         filename,
-        lockedBy: socket.userId
+        lockedBy: socket.data.userId,
       });
 
       if (deleteResult.deletedCount === 0) {
         // This is expected behavior - the lock may have already been cleaned up
         // by the open-file handler when the user switched to a different file.
         // Use debug level since this is not an error condition.
-        log.debug(`close-file: No lock found for ${filename} by ${socket.username} (already released or never acquired)`);
+        log.debug(`close-file: No lock found for ${filename} by ${socket.data.username} (already released or never acquired)`);
       } else {
-        log.debug(`close-file: Lock released for ${filename} by ${socket.username}`);
+        log.debug(`close-file: Lock released for ${filename} by ${socket.data.username}`);
       }
 
       // Update session
       await Models.sessions().updateOne(
         { socketId: socket.id },
-        { $pull: { activeFiles: filename } }
+        { $pull: { activeFiles: filename } },
       );
 
       // Broadcast to team - always broadcast so other users can update their state
-      io.to(socket.currentRoom).emit('file-closed', {
-        filename,
-        userId: socket.userId
-      });
+      // (a socket with no room has nobody to broadcast to)
+      if (socket.data.currentRoom) {
+        io.to(socket.data.currentRoom).emit('file-closed', {
+          filename,
+          userId: socket.data.userId,
+        });
+      }
 
-      log.debug(`${socket.username} closed file: ${filename}`);
+      log.debug(`${socket.data.username} closed file: ${filename}`);
     } catch (error) {
-      log.error(`Close file error: ${error.message}`);
+      log.error(`Close file error: ${errorMessage(error)}`);
       socket.emit('error', { message: 'Failed to close file' });
     }
   });
@@ -271,13 +310,20 @@ function registerFileLockHandlers(io, socket) {
   /**
    * File edit event (for real-time sync)
    */
-  socket.on('file-edit', async (data) => {
+  socket.on('file-edit', async (data: FileEditPayload | null | undefined) => {
     try {
-      const { filename, content, diff } = data;
-      const { teamId, projectId } = socket;
+      const { filename, content, diff } = data ?? {};
+      const { teamId, projectId } = socket.data;
 
       if (!teamId || !projectId) {
         return socket.emit('error', { message: 'Not in a project' });
+      }
+
+      // Malformed payload guard (not in the JS original): a non-string filename
+      // would become a Mongo operator in the lock filter below. Valid client
+      // payloads are unaffected.
+      if (!filename || typeof filename !== 'string') {
+        return socket.emit('error', { message: 'Filename is required' });
       }
 
       // Atomic acquire-or-verify (audit AUDIT-015).
@@ -298,47 +344,51 @@ function registerFileLockHandlers(io, socket) {
               teamId,
               projectId,
               filename,
-              lockedBy: socket.userId,
+              lockedBy: socket.data.userId,
               socketId: socket.id,
-              timestamp: new Date()
-            }
+              timestamp: new Date(),
+            },
           },
-          { upsert: true }
+          { upsert: true },
         );
         lockOwned = result.upsertedCount > 0;
-      } catch (e) {
+      } catch {
         // Concurrent insert lost the unique-index race — fall through to verify.
         lockOwned = false;
       }
 
       if (!lockOwned) {
         const existingLock = await Models.fileLocks().findOne({ teamId, projectId, filename });
-        if (!existingLock || existingLock.lockedBy !== socket.userId) {
+        if (!existingLock || existingLock.lockedBy !== socket.data.userId) {
           return socket.emit('error', { message: 'File is locked by another user' });
         }
       }
 
       // Broadcast to other users in the room (except sender)
-      socket.to(socket.currentRoom).emit('file-update', {
-        filename,
-        content,
-        diff,
-        userId: socket.userId
-      });
+      if (socket.data.currentRoom) {
+        socket.to(socket.data.currentRoom).emit('file-update', {
+          filename,
+          content,
+          diff,
+          userId: socket.data.userId,
+        });
+      }
 
-      // Auto-save content to disk (debounced)
-      debouncedFileSave(projectId, teamId, socket.userId, filename, content);
+      // Auto-save content to disk (debounced). Non-string content (e.g. a
+      // diff-only edit) is still broadcast, as in the JS, but can never be saved —
+      // there the background save just failed and logged.
+      if (typeof content === 'string') {
+        debouncedFileSave(projectId, teamId, socket.data.userId, filename, content);
+      }
 
       // Update last activity
       await Models.sessions().updateOne(
         { socketId: socket.id },
-        { $set: { lastActivity: new Date() } }
+        { $set: { lastActivity: new Date() } },
       );
     } catch (error) {
-      log.error(`File edit error: ${error.message}`);
+      log.error(`File edit error: ${errorMessage(error)}`);
       socket.emit('error', { message: 'Failed to broadcast edit' });
     }
   });
 }
-
-module.exports = { registerFileLockHandlers };
