@@ -1,42 +1,38 @@
-# CodeX Backend API
+# CodeX Backend API (TypeScript + Fastify)
 # Multi-stage build for production deployment
 
 # ===========================================
-# Stage 1: Install dependencies
+# Stage 1: Production dependencies only
 # ===========================================
-FROM node:18-alpine AS dependencies
+FROM node:22-alpine AS dependencies
 
 WORKDIR /app
 
-# Copy package files
 COPY package*.json ./
 
-# Install production dependencies
-RUN npm ci --only=production && npm cache clean --force
+RUN npm ci --omit=dev && npm cache clean --force
 
 # ===========================================
-# Stage 2: Build application
+# Stage 2: Compile TypeScript -> dist/
 # ===========================================
-FROM node:18-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
-# Copy package files
 COPY package*.json ./
 
-# Install all dependencies (including dev for building)
+# All dependencies (dev included — typescript is a devDependency)
 RUN npm ci
 
-# Copy source code
+COPY tsconfig.json ./
 COPY src/ ./src/
 
-# If you have a build step, run it here
-# RUN npm run build
+RUN npm run build
 
 # ===========================================
 # Stage 3: Production image
 # ===========================================
-FROM node:18-alpine
+FROM node:22-alpine
 
 LABEL maintainer="CodeX Team"
 LABEL version="1.0"
@@ -56,11 +52,11 @@ RUN apk add --no-cache \
     tini \
     docker-cli
 
-# Copy node_modules from dependencies stage
+# Production node_modules from the dependencies stage
 COPY --from=dependencies /app/node_modules ./node_modules
 
-# Copy application code
-COPY --from=builder /app/src ./src
+# Compiled application
+COPY --from=builder /app/dist ./dist
 COPY package*.json ./
 
 # Create non-root user
@@ -81,4 +77,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
 ENTRYPOINT ["/sbin/tini", "--"]
 
 # Start the application
-CMD ["node", "src/server.js"]
+CMD ["node", "dist/server.js"]

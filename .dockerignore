@@ -1,0 +1,13 @@
+node_modules
+dist
+coverage
+projects
+data
+.env
+.env.*
+!.env.example
+!.env.container.example
+.git
+tests
+docs
+*.md

@@ -5,7 +5,7 @@
 #   - MongoDB            (primary datastore)
 #   - Redis + SRH        (local cache, fronted by an Upstash-compatible REST proxy
 #                         so the unchanged @upstash/redis client works locally)
-#   - backend            (Express + Socket.io API/WebSocket server)
+#   - backend            (Fastify + Socket.io API/WebSocket server, TypeScript)
 #
 #   docker compose up --build
 #
@@ -35,7 +35,7 @@ services:
     volumes:
       - mongodb_data:/data/db
       # NOTE: scripts/mongo-init.js is intentionally NOT mounted. The backend
-      # creates every index it needs at startup (src/models/index.js), and the
+      # creates every index it needs at startup (src/models/index.ts), and the
       # init script defined some of the same indexes with different options
       # (e.g. containerMappings.projectId unique vs sparse, lastActivity plain
       # vs TTL) — that triggered MongoDB IndexOptionsConflict and crash-looped
@@ -110,7 +110,7 @@ services:
       - ./:/app:ro
 
   # ---------------------------------------------------------------------------
-  # CodeX backend — Express + Socket.io API server.
+  # CodeX backend — Fastify + Socket.io API server (TypeScript, compiled to dist/).
   # ---------------------------------------------------------------------------
   backend:
     build:
@@ -169,6 +169,22 @@ services:
 
       # --- AI (Groq) — optional; set GROQ_API_KEY to enable AI features ---
       GROQ_API_KEY: ${GROQ_API_KEY:-}
+
+      # --- Logging / API docs (optional) ---
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Swagger UI at /docs. Empty = default (off when NODE_ENV=production).
+      ENABLE_API_DOCS: ${ENABLE_API_DOCS:-}
+
+      # --- WebRTC ICE servers for voice/video (GET /api/rtc/ice-servers) — optional ---
+      # Empty STUN_URLS = built-in public STUN defaults. TURN is only advertised
+      # when TURN_URLS is set together with TURN_SECRET (coturn use-auth-secret)
+      # or TURN_USERNAME + TURN_CREDENTIAL (static).
+      STUN_URLS: ${STUN_URLS:-}
+      TURN_URLS: ${TURN_URLS:-}
+      TURN_SECRET: ${TURN_SECRET:-}
+      TURN_USERNAME: ${TURN_USERNAME:-}
+      TURN_CREDENTIAL: ${TURN_CREDENTIAL:-}
+      TURN_CREDENTIAL_TTL_SECONDS: ${TURN_CREDENTIAL_TTL_SECONDS:-3600}
     ports:
       - "${BACKEND_PORT:-2000}:2000"
     volumes:
