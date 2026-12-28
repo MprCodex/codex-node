@@ -3,6 +3,7 @@
  * and the Socket.io server attached, without listening. `server.ts` owns the
  * process lifecycle; tests call `buildApp()` and use `app.inject()`.
  */
+import { execFile } from 'node:child_process';
 import Fastify, { LogController, type FastifyBaseLogger } from 'fastify';
 import cors from '@fastify/cors';
 import formbody from '@fastify/formbody';
@@ -15,6 +16,7 @@ import sjson from 'secure-json-parse';
 import { Server } from 'socket.io';
 
 import { env } from './config/env';
+import { Models } from './models';
 import { authenticate, requireAdmin } from './plugins/auth';
 import { errorHandler, notFoundHandler, registerRequestLogger } from './plugins/errorHandler';
 import { RateLimitError } from './utils/errors';
@@ -38,6 +40,24 @@ const DEFAULT_DEV_ORIGINS = [
   'http://localhost:5173',
   'http://127.0.0.1:5173',
 ];
+
+const DOCKER_CHECK_TTL_MS = 15_000;
+let dockerCheck: { at: number; result: Promise<boolean> } | undefined;
+
+/**
+ * `docker info` without blocking the event loop (DockerUtils.isDockerAvailable is
+ * spawnSync), bounded by a timeout and cached so a flood of public /ready
+ * probes costs at most one child process per TTL.
+ */
+function isDockerReady(): Promise<boolean> {
+  if (!dockerCheck || Date.now() - dockerCheck.at > DOCKER_CHECK_TTL_MS) {
+    const result = new Promise<boolean>((resolve) => {
+      execFile('docker', ['info'], { timeout: 2000 }, (error) => resolve(!error));
+    });
+    dockerCheck = { at: Date.now(), result };
+  }
+  return dockerCheck.result;
+}
 
 type OriginCallback = (err: Error | null, allow: boolean) => void;
 
@@ -143,6 +163,20 @@ export async function buildApp() {
     status: 'ok',
     timestamp: new Date().toISOString(),
   }));
+
+  // Readiness: can this instance serve requests? Mongo is required; Docker is
+  // reported but optional (auth, teams and chat work without it).
+  app.get('/ready', { schema: { tags: ['health'], security: [] } }, async (_request, reply) => {
+    let database = false;
+    try {
+      await Models.getDB().command({ ping: 1 }); // getDB() throws when not connected yet
+      database = true;
+    } catch {
+      // reported as database: false
+    }
+    const checks = { database, docker: await isDockerReady() };
+    return reply.code(database ? 200 : 503).send({ status: database ? 'ready' : 'not-ready', checks });
+  });
 
   app.get(
     '/api/admin/health',
