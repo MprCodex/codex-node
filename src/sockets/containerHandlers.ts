@@ -1,23 +1,45 @@
-const containerService = require('../services/containerService');
-const { authorizeProject } = require('./socketAuth');
-const { socketLogger: log } = require('../utils/logger');
+import containerService from '../services/containerService';
+import { authorizeProject } from './socketAuth';
+import { socketLogger as log } from '../utils/logger';
+import { errorMessage } from '../utils/errors';
+import type { AppServer, AppSocket } from '../types/socket';
+
+/** Untrusted client payload shared by the container events. */
+interface ContainerPayload {
+  projectId?: unknown;
+  pause?: unknown;
+  command?: unknown;
+}
+
+type Payload = ContainerPayload | null | undefined;
 
 /**
  * Register container management socket handlers
  */
-function registerContainerHandlers(io, socket) {
+export function registerContainerHandlers(_io: AppServer, socket: AppSocket): void {
+  const resolveProjectId = (data: Payload): unknown => data?.projectId || socket.data.projectId;
+
+  const emitContainerError = (data: Payload, error: unknown): void => {
+    socket.emit('container-error', {
+      projectId: resolveProjectId(data),
+      error: errorMessage(error)
+    });
+  };
+
   /**
    * Start project container
    */
-  socket.on('start-container', async (data) => {
+  socket.on('start-container', async (data: Payload) => {
     try {
-      const projectId = data?.projectId || socket.projectId;
+      const projectId = resolveProjectId(data);
 
       if (!projectId) {
         return socket.emit('error', { message: 'Project ID required' });
       }
 
       // AUTHZ — sockets bypass HTTP middleware; check team membership inline.
+      // (authorizeProject rejects non-string ids; the typeof check only narrows.)
+      if (typeof projectId !== 'string') return socket.emit('container-error', { projectId, error: 'Forbidden' });
       const ctx = await authorizeProject(socket, projectId);
       if (!ctx) return socket.emit('container-error', { projectId, error: 'Forbidden' });
 
@@ -38,8 +60,8 @@ function registerContainerHandlers(io, socket) {
       });
 
       // Notify room members
-      if (socket.currentRoom) {
-        socket.to(socket.currentRoom).emit('container-status', {
+      if (socket.data.currentRoom) {
+        socket.to(socket.data.currentRoom).emit('container-status', {
           projectId,
           containerId: containerDetails.containerId,
           status: 'running',
@@ -54,26 +76,24 @@ function registerContainerHandlers(io, socket) {
         message: 'Container started successfully'
       });
     } catch (error) {
-      log.error(`Start container error: ${error.message}`);
-      socket.emit('container-error', {
-        projectId: data?.projectId || socket.projectId,
-        error: error.message
-      });
+      log.error(`Start container error: ${errorMessage(error)}`);
+      emitContainerError(data, error);
     }
   });
 
   /**
    * Stop/pause project container
    */
-  socket.on('stop-container', async (data) => {
+  socket.on('stop-container', async (data: Payload) => {
     try {
-      const projectId = data?.projectId || socket.projectId;
+      const projectId = resolveProjectId(data);
       const pause = data?.pause !== false; // Default to pause
 
       if (!projectId) {
         return socket.emit('error', { message: 'Project ID required' });
       }
 
+      if (typeof projectId !== 'string') return socket.emit('container-error', { projectId, error: 'Forbidden' });
       const ctx = await authorizeProject(socket, projectId);
       if (!ctx) return socket.emit('container-error', { projectId, error: 'Forbidden' });
 
@@ -93,8 +113,8 @@ function registerContainerHandlers(io, socket) {
       });
 
       // Notify room members
-      if (socket.currentRoom) {
-        socket.to(socket.currentRoom).emit('container-status', {
+      if (socket.data.currentRoom) {
+        socket.to(socket.data.currentRoom).emit('container-status', {
           projectId,
           status
         });
@@ -106,25 +126,23 @@ function registerContainerHandlers(io, socket) {
         message: `Container ${status} successfully`
       });
     } catch (error) {
-      log.error(`Stop container error: ${error.message}`);
-      socket.emit('container-error', {
-        projectId: data?.projectId || socket.projectId,
-        error: error.message
-      });
+      log.error(`Stop container error: ${errorMessage(error)}`);
+      emitContainerError(data, error);
     }
   });
 
   /**
    * Get container status
    */
-  socket.on('get-container-status', async (data) => {
+  socket.on('get-container-status', async (data: Payload) => {
     try {
-      const projectId = data?.projectId || socket.projectId;
+      const projectId = resolveProjectId(data);
 
       if (!projectId) {
         return socket.emit('error', { message: 'Project ID required' });
       }
 
+      if (typeof projectId !== 'string') return socket.emit('container-error', { projectId, error: 'Forbidden' });
       const ctx = await authorizeProject(socket, projectId);
       if (!ctx) return socket.emit('container-error', { projectId, error: 'Forbidden' });
 
@@ -146,28 +164,31 @@ function registerContainerHandlers(io, socket) {
         });
       }
     } catch (error) {
-      log.error(`Get container status error: ${error.message}`);
-      socket.emit('container-error', {
-        projectId: data?.projectId || socket.projectId,
-        error: error.message
-      });
+      log.error(`Get container status error: ${errorMessage(error)}`);
+      emitContainerError(data, error);
     }
   });
 
   /**
    * Execute command in container (via socket)
    */
-  socket.on('container-exec', async (data) => {
+  socket.on('container-exec', async (data: Payload) => {
     try {
-      const { command } = data;
-      const projectId = data?.projectId || socket.projectId;
+      // Parity with the original `const { command } = data`: a missing payload lands on 'container-error'.
+      if (data == null) throw new TypeError(`Cannot destructure property 'command' of 'data' as it is ${data}.`);
+      const command = data.command;
+      const projectId = resolveProjectId(data);
 
       if (!projectId || !command) {
         return socket.emit('error', { message: 'Project ID and command required' });
       }
 
+      if (typeof projectId !== 'string') return socket.emit('container-error', { projectId, error: 'Forbidden' });
       const ctx = await authorizeProject(socket, projectId);
       if (!ctx) return socket.emit('container-error', { projectId, error: 'Forbidden' });
+
+      // After authz so a malformed command from a non-member still gets 'Forbidden', as before.
+      if (typeof command !== 'string') throw new TypeError('command must be a string');
 
       const result = await containerService.execInContainer(projectId, command);
 
@@ -179,13 +200,8 @@ function registerContainerHandlers(io, socket) {
         stderr: result.stderr
       });
     } catch (error) {
-      log.error(`Container exec error: ${error.message}`);
-      socket.emit('container-error', {
-        projectId: data?.projectId || socket.projectId,
-        error: error.message
-      });
+      log.error(`Container exec error: ${errorMessage(error)}`);
+      emitContainerError(data, error);
     }
   });
 }
-
-module.exports = { registerContainerHandlers };
